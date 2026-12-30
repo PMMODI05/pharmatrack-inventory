@@ -1,12 +1,16 @@
 """
 PharmaTrack — Batch & Expiry Inventory Management System
 A single-folder Streamlit + SQLite web application for pharmaceutical
-batch tracking, expiry risk monitoring, bulk CSV imports, audit logging,
-and stock lifecycle management.
+batch tracking, expiry risk monitoring, FEFO dispatch, quarantine control,
+restock PO suggestions, bulk CSV imports, audit logging, and PDF compliance reports.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import io
+import secrets
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -15,7 +19,10 @@ from typing import Optional
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import qrcode
 import streamlit as st
+from fpdf import FPDF
+from PIL import Image, ImageDraw, ImageFont
 
 # ---------------------------------------------------------------------------
 # Configuration & Constants
@@ -39,8 +46,18 @@ CRITICAL_DAYS = 30
 
 STATUS_EXPIRED = "Expired"
 STATUS_CRITICAL = "Critical (≤30d)"
+STATUS_QUARANTINED = "Quarantined"
 
-AUDIT_ACTIONS = ["ADD", "UPDATE", "DELETE", "BULK_UPLOAD"]
+AUDIT_ACTIONS = [
+    "ADD",
+    "UPDATE",
+    "DELETE",
+    "BULK_UPLOAD",
+    "DISPATCH",
+    "QUARANTINE",
+    "RELEASE_QUARANTINE",
+    "PDF_EXPORT",
+]
 
 REQUIRED_CSV_COLUMNS = [
     "batch_code",
@@ -106,8 +123,8 @@ CUSTOM_CSS = """
         background: rgba(255, 255, 255, 0.06);
         border: 1px solid rgba(255, 255, 255, 0.10);
         border-radius: 10px;
-        padding: 0.55rem 0.85rem;
-        margin-bottom: 0.45rem;
+        padding: 0.5rem 0.85rem;
+        margin-bottom: 0.4rem;
         transition: all 0.2s ease;
     }
     section[data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
@@ -116,6 +133,26 @@ CUSTOM_CSS = """
     }
     section[data-testid="stSidebar"] hr {
         border-color: rgba(255, 255, 255, 0.16);
+    }
+    /* Sidebar action buttons (e.g., Logout) */
+    section[data-testid="stSidebar"] div[data-testid="stButton"] button {
+        background-color: rgba(11, 58, 99, 0.45) !important;
+        color: #FFFFFF !important;
+        border: 1px solid rgba(255, 255, 255, 0.22) !important;
+        border-radius: 10px !important;
+        font-weight: 600 !important;
+        transition: all 0.2s ease !important;
+    }
+    section[data-testid="stSidebar"] div[data-testid="stButton"] button:hover,
+    section[data-testid="stSidebar"] div[data-testid="stButton"] button:focus {
+        background-color: rgba(255, 255, 255, 0.16) !important;
+        border-color: rgba(255, 255, 255, 0.45) !important;
+        color: #FFFFFF !important;
+    }
+    section[data-testid="stSidebar"] div[data-testid="stButton"] button p,
+    section[data-testid="stSidebar"] div[data-testid="stButton"] button span,
+    section[data-testid="stSidebar"] div[data-testid="stButton"] button div {
+        color: #FFFFFF !important;
     }
     /* Sidebar Alert Settings expander */
     section[data-testid="stSidebar"] div[data-testid="stExpander"],
@@ -272,6 +309,7 @@ CUSTOM_CSS = """
     .pill-critical { background: #FFEDD5; color: #9A3412; border: 1px solid #FDBA74; }
     .pill-warning { background: #FEF3C7; color: #92400E; border: 1px solid #FCD34D; }
     .pill-safe { background: #CCFBF1; color: #115E59; border: 1px solid #5EEAD4; }
+    .pill-quarantined { background: #F3E8FF; color: #6B21A8; border: 1px solid #C084FC; }
     .pill-low { background: #EDE9FE; color: #5B21B6; border: 1px solid #C4B5FD; }
 
     /* Brand block in sidebar */
@@ -309,7 +347,7 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 # Dynamic Status Helpers
 # ---------------------------------------------------------------------------
 def get_status_labels(warning_days: int) -> tuple[str, str, str, str]:
-    """Return ordered status labels reflecting the live warning window."""
+    """Return ordered expiry status labels reflecting the live warning window."""
     warning_label = f"Warning (≤{warning_days}d)"
     safe_label = f"Safe (>{warning_days}d)"
     return STATUS_EXPIRED, STATUS_CRITICAL, warning_label, safe_label
@@ -318,10 +356,11 @@ def get_status_labels(warning_days: int) -> tuple[str, str, str, str]:
 def get_status_colors(warning_label: str, safe_label: str) -> dict[str, str]:
     """Return consistent clinical palette mapped to active status labels."""
     return {
-        STATUS_EXPIRED: "#DC2626",   # Clinical Red
-        STATUS_CRITICAL: "#EA580C",  # Alert Orange
-        warning_label: "#D97706",    # Amber
-        safe_label: "#0D9488",       # Healthcare Teal
+        STATUS_EXPIRED: "#DC2626",      # Clinical Red
+        STATUS_CRITICAL: "#EA580C",     # Alert Orange
+        warning_label: "#D97706",       # Amber
+        safe_label: "#0D9488",          # Healthcare Teal
+        STATUS_QUARANTINED: "#7C3AED",  # Recall Purple
     }
 
 
@@ -402,12 +441,12 @@ def _build_seed_records() -> list[tuple]:
     records = []
     for code, name, cat, mfr, qty, price, mfg_ago, exp_off, supplier in specs:
         mfg_date, exp_date = dates(mfg_ago, exp_off)
-        records.append((code, name, cat, mfr, qty, price, mfg_date, exp_date, supplier, now_str))
+        records.append((code, name, cat, mfr, qty, price, mfg_date, exp_date, supplier, now_str, 0))
     return records
 
 
 def init_db() -> None:
-    """Create batches and audit_logs tables if missing; seed 25 batches when empty."""
+    """Create tables if missing, migrate quarantined column safely, and seed when empty."""
     with get_connection() as conn:
         conn.execute(
             """
@@ -422,10 +461,19 @@ def init_db() -> None:
                 manufacture_date TEXT NOT NULL,
                 expiry_date TEXT NOT NULL,
                 supplier TEXT NOT NULL,
-                last_updated TEXT NOT NULL
+                last_updated TEXT NOT NULL,
+                quarantined INTEGER DEFAULT 0
             )
             """
         )
+        # Safe migration for existing databases created before quarantine support
+        try:
+            conn.execute(
+                "ALTER TABLE batches ADD COLUMN quarantined INTEGER DEFAULT 0"
+            )
+        except sqlite3.OperationalError:
+            pass
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS audit_logs (
@@ -433,10 +481,43 @@ def init_db() -> None:
                 timestamp TEXT NOT NULL,
                 action TEXT NOT NULL,
                 batch_code TEXT NOT NULL,
-                details TEXT NOT NULL
+                details TEXT NOT NULL,
+                username TEXT DEFAULT 'system'
             )
             """
         )
+        # Safe migration for existing audit_logs created before RBAC
+        try:
+            conn.execute(
+                "ALTER TABLE audit_logs ADD COLUMN username TEXT DEFAULT 'system'"
+            )
+        except sqlite3.OperationalError:
+            pass
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL
+            )
+            """
+        )
+        user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        if user_count == 0:
+            demo_users = [
+                ("admin", hash_password("admin123"), "Admin"),
+                ("staff", hash_password("staff123"), "Staff"),
+            ]
+            conn.executemany(
+                """
+                INSERT INTO users (username, password_hash, role)
+                VALUES (?, ?, ?)
+                """,
+                demo_users,
+            )
+
         count = conn.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
         if count == 0:
             conn.executemany(
@@ -444,13 +525,54 @@ def init_db() -> None:
                 INSERT INTO batches (
                     batch_code, medicine_name, category, manufacturer,
                     quantity, unit_price, manufacture_date, expiry_date,
-                    supplier, last_updated
+                    supplier, last_updated, quarantined
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 _build_seed_records(),
             )
         conn.commit()
+
+
+def hash_password(password: str, salt: Optional[str] = None) -> str:
+    """Hash a password using salted SHA-256 (stored as salt$hexdigest)."""
+    if salt is None:
+        salt = secrets.token_hex(16)
+    digest = hashlib.sha256(f"{salt}{password}".encode("utf-8")).hexdigest()
+    return f"{salt}${digest}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    """Verify a plaintext password against a stored salted SHA-256 hash."""
+    if "$" not in stored_hash:
+        return False
+    salt, expected_digest = stored_hash.split("$", 1)
+    actual_digest = hashlib.sha256(f"{salt}{password}".encode("utf-8")).hexdigest()
+    return hmac.compare_digest(actual_digest, expected_digest)
+
+
+def authenticate_user(username: str, password: str) -> Optional[dict]:
+    """Authenticate a user via parameterized SQL and salted SHA-256 verification."""
+    clean_user = username.strip()
+    if not clean_user or not password:
+        return None
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT id, username, password_hash, role FROM users WHERE LOWER(username) = LOWER(?)",
+            (clean_user,),
+        ).fetchone()
+    if row and verify_password(password, str(row["password_hash"])):
+        return {"username": str(row["username"]), "role": str(row["role"])}
+    return None
+
+
+def _current_username() -> str:
+    """Return the currently logged-in username from session state, or 'system'."""
+    try:
+        user = st.session_state.get("username")
+        return str(user) if user else "system"
+    except Exception:
+        return "system"
 
 
 def log_audit_event(
@@ -458,25 +580,27 @@ def log_audit_event(
     batch_code: str,
     details: str,
     conn: Optional[sqlite3.Connection] = None,
+    username: Optional[str] = None,
 ) -> None:
     """Record an activity entry in audit_logs using a parameterized SQL query."""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    actor = username if username else _current_username()
     if conn is not None:
         conn.execute(
             """
-            INSERT INTO audit_logs (timestamp, action, batch_code, details)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO audit_logs (timestamp, action, batch_code, details, username)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (timestamp, action, batch_code, details),
+            (timestamp, action, batch_code, details, actor),
         )
     else:
         with get_connection() as local_conn:
             local_conn.execute(
                 """
-                INSERT INTO audit_logs (timestamp, action, batch_code, details)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO audit_logs (timestamp, action, batch_code, details, username)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (timestamp, action, batch_code, details),
+                (timestamp, action, batch_code, details, actor),
             )
             local_conn.commit()
     load_audit_logs.clear()
@@ -490,7 +614,7 @@ def load_batches() -> pd.DataFrame:
             """
             SELECT id, batch_code, medicine_name, category, manufacturer,
                    quantity, unit_price, manufacture_date, expiry_date,
-                   supplier, last_updated
+                   supplier, last_updated, COALESCE(quarantined, 0) AS quarantined
             FROM batches
             ORDER BY expiry_date ASC, batch_code ASC
             """,
@@ -504,7 +628,7 @@ def enrich_batches(
     warning_days: int,
     low_stock_threshold: int,
 ) -> pd.DataFrame:
-    """Attach computed expiry, valuation, and stock-flag columns using live thresholds."""
+    """Attach computed expiry, quarantine, valuation, and stock-flag columns."""
     if df_raw.empty:
         return df_raw.copy()
 
@@ -512,7 +636,12 @@ def enrich_batches(
     today = pd.Timestamp(date.today())
     exp_dates = pd.to_datetime(df["expiry_date"], errors="coerce")
     df["days_left"] = (exp_dates - today).dt.days.fillna(0).astype(int)
-    df["status"] = df["days_left"].apply(lambda d: classify_status(d, warning_days))
+    df["quarantined"] = df["quarantined"].fillna(0).astype(int)
+    df["expiry_status"] = df["days_left"].apply(lambda d: classify_status(d, warning_days))
+    df["status"] = df.apply(
+        lambda r: STATUS_QUARANTINED if int(r["quarantined"]) == 1 else r["expiry_status"],
+        axis=1,
+    )
     df["total_value"] = (df["quantity"] * df["unit_price"]).round(2)
     df["stock_flag"] = df["quantity"].apply(
         lambda q: "Low Stock" if q < low_stock_threshold else "In Stock"
@@ -526,13 +655,185 @@ def load_audit_logs() -> pd.DataFrame:
     with get_connection() as conn:
         df = pd.read_sql_query(
             """
-            SELECT id, timestamp, action, batch_code, details
+            SELECT id, timestamp, COALESCE(username, 'system') AS username,
+                   action, batch_code, details
             FROM audit_logs
             ORDER BY id DESC
             """,
             conn,
         )
     return df
+
+
+def generate_qr_label_png(
+    batch_code: str,
+    medicine_name: str,
+    expiry_date: str,
+    quantity: int,
+) -> bytes:
+    """Generate a printable PNG pharmacy batch label containing a QR code and key text."""
+    payload = (
+        f"Batch Code: {batch_code}\n"
+        f"Medicine: {medicine_name}\n"
+        f"Expiry Date: {expiry_date}\n"
+        f"Quantity: {int(quantity)} units"
+    )
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=8,
+        border=2,
+    )
+    qr.add_data(payload)
+    qr.make(fit=True)
+    qr_img = qr.make_image(fill_color="#0B3A63", back_color="white").convert("RGB")
+
+    # Build printable label canvas around QR code
+    qr_w, qr_h = qr_img.size
+    canvas_w = max(qr_w + 60, 380)
+    canvas_h = qr_h + 135
+    label = Image.new("RGB", (canvas_w, canvas_h), "#FFFFFF")
+    draw = ImageDraw.Draw(label)
+
+    # Top corporate bar
+    draw.rectangle([0, 0, canvas_w, 34], fill="#0B3A63")
+    draw.rectangle([0, 34, canvas_w, 38], fill="#0D9488")
+
+    try:
+        font_title = ImageFont.truetype("arialbd.ttf", 14)
+        font_bold = ImageFont.truetype("arialbd.ttf", 13)
+        font_reg = ImageFont.truetype("arial.ttf", 12)
+    except OSError:
+        font_title = ImageFont.load_default()
+        font_bold = font_title
+        font_reg = font_title
+
+    draw.text((14, 9), "PHARMATRACK  |  BATCH LABEL", fill="#FFFFFF", font=font_title)
+
+    # Center QR code
+    qr_x = (canvas_w - qr_w) // 2
+    qr_y = 48
+    label.paste(qr_img, (qr_x, qr_y))
+
+    # Batch details footer
+    text_y = qr_y + qr_h + 10
+    med_short = medicine_name if len(medicine_name) <= 36 else medicine_name[:33] + "..."
+    draw.text((18, text_y), f"Batch: {batch_code}", fill="#0B3A63", font=font_bold)
+    draw.text((18, text_y + 20), f"Medicine: {med_short}", fill="#0F172A", font=font_reg)
+    draw.text(
+        (18, text_y + 39),
+        f"Expiry: {expiry_date}   |   Qty: {int(quantity):,} units",
+        fill="#334155",
+        font=font_reg,
+    )
+
+    # Outer border
+    draw.rectangle([1, 1, canvas_w - 2, canvas_h - 2], outline="#CBD5E1", width=2)
+
+    buf = io.BytesIO()
+    label.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def render_login_screen() -> None:
+    """Render a clean dark-navy/teal RBAC login gate before granting app access."""
+    st.markdown(
+        """
+        <style>
+            section[data-testid="stSidebar"] { display: none; }
+            .stApp {
+                background: linear-gradient(135deg, #072A47 0%, #0B3A63 45%, #0B5F66 100%) !important;
+            }
+            .login-hero {
+                text-align: center;
+                padding: 1.5rem 0 1rem 0;
+                color: #FFFFFF;
+            }
+            .login-hero h1 {
+                margin: 0;
+                font-size: 2.1rem;
+                font-weight: 800;
+                letter-spacing: -0.02em;
+                color: #FFFFFF;
+            }
+            .login-hero p {
+                margin: 0.35rem 0 0 0;
+                font-size: 0.96rem;
+                color: rgba(230, 240, 250, 0.85);
+            }
+            .demo-box {
+                background: rgba(255, 255, 255, 0.10);
+                border: 1px solid rgba(255, 255, 255, 0.22);
+                border-radius: 12px;
+                padding: 0.85rem 1.05rem;
+                margin-top: 1rem;
+                color: #E6F0FA;
+                font-size: 0.83rem;
+            }
+            .demo-box strong { color: #FFFFFF; }
+            .demo-box code {
+                background: rgba(255, 255, 255, 0.16);
+                color: #FFFFFF;
+                padding: 0.1rem 0.35rem;
+                border-radius: 5px;
+            }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    _, center, _ = st.columns([1.05, 1.35, 1.05])
+    with center:
+        st.markdown(
+            """
+            <div class="login-hero">
+                <h1>💊 PharmaTrack</h1>
+                <p>Batch &amp; Expiry Inventory Management System</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        with st.form("login_form"):
+            st.markdown(
+                "<div style='font-size:1.1rem; font-weight:700; color:#0F172A; margin-bottom:0.2rem;'>Sign In</div>"
+                "<div style='font-size:0.82rem; color:#64748B; margin-bottom:0.65rem;'>Authorized pharmaceutical personnel only.</div>",
+                unsafe_allow_html=True,
+            )
+            username_input = st.text_input("Username", placeholder="Enter username")
+            password_input = st.text_input(
+                "Password", type="password", placeholder="Enter password"
+            )
+            login_submitted = st.form_submit_button(
+                "🔐 Sign In to PharmaTrack",
+                type="primary",
+                width="stretch",
+            )
+
+        if login_submitted:
+            user = authenticate_user(username_input, password_input)
+            if user:
+                st.session_state["authenticated"] = True
+                st.session_state["username"] = user["username"]
+                st.session_state["role"] = user["role"]
+                st.rerun()
+            else:
+                st.error("Invalid username or password. Please try again.")
+
+        st.markdown(
+            """
+            <div class="demo-box">
+                <div style="font-weight:700; margin-bottom:0.35rem; color:#FFFFFF;">Demo Evaluation Credentials</div>
+                <div style="margin-bottom:0.22rem;">
+                    <strong>Admin</strong> (Full Access): &nbsp;<code>admin</code> / <code>admin123</code>
+                </div>
+                <div>
+                    <strong>Staff</strong> (Dashboard, Inventory, FEFO, Add Batch): &nbsp;<code>staff</code> / <code>staff123</code>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
 
 def batch_code_exists(batch_code: str) -> bool:
@@ -573,9 +874,9 @@ def insert_batch(
             INSERT INTO batches (
                 batch_code, medicine_name, category, manufacturer,
                 quantity, unit_price, manufacture_date, expiry_date,
-                supplier, last_updated
+                supplier, last_updated, quarantined
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             """,
             (
                 clean_code,
@@ -611,7 +912,7 @@ def bulk_insert_batches(
 ) -> None:
     """Insert validated CSV batch rows in one transaction and record BULK_UPLOAD."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    records = [(*row, now_str) for row in valid_rows]
+    records = [(*row, now_str, 0) for row in valid_rows]
     with get_connection() as conn:
         if records:
             conn.executemany(
@@ -619,9 +920,9 @@ def bulk_insert_batches(
                 INSERT INTO batches (
                     batch_code, medicine_name, category, manufacturer,
                     quantity, unit_price, manufacture_date, expiry_date,
-                    supplier, last_updated
+                    supplier, last_updated, quarantined
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 records,
             )
@@ -691,6 +992,40 @@ def update_batch(
     load_batches.clear()
 
 
+def set_batch_quarantine(batch_code: str, quarantined: bool) -> None:
+    """Toggle quarantine status for a batch and log QUARANTINE / RELEASE_QUARANTINE."""
+    flag = 1 if quarantined else 0
+    action = "QUARANTINE" if quarantined else "RELEASE_QUARANTINE"
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT medicine_name, quantity FROM batches WHERE batch_code = ?",
+            (batch_code,),
+        ).fetchone()
+        conn.execute(
+            """
+            UPDATE batches
+            SET quarantined = ?, last_updated = ?
+            WHERE batch_code = ?
+            """,
+            (flag, now_str, batch_code),
+        )
+        med_name = row["medicine_name"] if row else batch_code
+        qty = int(row["quantity"]) if row else 0
+        if quarantined:
+            details = f"Placed {med_name} on recall/quarantine hold (Qty: {qty}; excluded from FEFO dispatch)"
+        else:
+            details = f"Released {med_name} from quarantine back to active inventory (Qty: {qty})"
+        log_audit_event(
+            action=action,
+            batch_code=batch_code,
+            details=details,
+            conn=conn,
+        )
+        conn.commit()
+    load_batches.clear()
+
+
 def delete_batch(batch_code: str) -> None:
     """Delete a batch record by its unique batch code and log a DELETE audit entry."""
     with get_connection() as conn:
@@ -712,6 +1047,82 @@ def delete_batch(batch_code: str) -> None:
             details=details,
             conn=conn,
         )
+        conn.commit()
+    load_batches.clear()
+
+
+def compute_fefo_plan(
+    eligible_df: pd.DataFrame,
+    requested_qty: int,
+) -> tuple[list[dict], int]:
+    """
+    Build a First-Expired, First-Out (FEFO) deduction plan from eligible batches
+    (non-expired, non-quarantined, quantity > 0).
+    Returns (allocations_list, remaining_shortfall).
+    """
+    if eligible_df.empty or requested_qty <= 0:
+        return [], max(0, int(requested_qty))
+
+    sorted_df = eligible_df.sort_values(
+        by=["expiry_date", "batch_code"], ascending=[True, True]
+    )
+    remaining = int(requested_qty)
+    allocations: list[dict] = []
+
+    for _, row in sorted_df.iterrows():
+        if remaining <= 0:
+            break
+        avail = int(row["quantity"])
+        if avail <= 0:
+            continue
+        deduct = min(avail, remaining)
+        unit_price = float(row["unit_price"])
+        allocations.append(
+            {
+                "batch_code": str(row["batch_code"]),
+                "medicine_name": str(row["medicine_name"]),
+                "expiry_date": str(row["expiry_date"]),
+                "days_left": int(row["days_left"]),
+                "available_qty": avail,
+                "deduct_qty": deduct,
+                "remaining_qty": avail - deduct,
+                "unit_price": unit_price,
+                "dispatch_value": round(deduct * unit_price, 2),
+            }
+        )
+        remaining -= deduct
+
+    return allocations, remaining
+
+
+def execute_fefo_dispatch(allocations: list[dict], medicine_name: str) -> None:
+    """Atomically deduct stock for each FEFO batch and log DISPATCH entries."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_connection() as conn:
+        for item in allocations:
+            cursor = conn.execute(
+                """
+                UPDATE batches
+                SET quantity = quantity - ?, last_updated = ?
+                WHERE batch_code = ? AND quantity >= ? AND COALESCE(quarantined, 0) = 0
+                """,
+                (item["deduct_qty"], now_str, item["batch_code"], item["deduct_qty"]),
+            )
+            if cursor.rowcount != 1:
+                conn.rollback()
+                raise ValueError(
+                    f"Insufficient or quarantined stock for batch {item['batch_code']}. Please refresh and try again."
+                )
+            log_audit_event(
+                action="DISPATCH",
+                batch_code=item["batch_code"],
+                details=(
+                    f"FEFO dispatch of {item['deduct_qty']} units of {medicine_name} | "
+                    f"Stock: {item['available_qty']} → {item['remaining_qty']} | "
+                    f"Expiry: {item['expiry_date']} | Value: ₹{item['dispatch_value']:,.2f}"
+                ),
+                conn=conn,
+            )
         conn.commit()
     load_batches.clear()
 
@@ -752,16 +1163,13 @@ def validate_bulk_csv(
     upload_df: pd.DataFrame,
     existing_codes_lower: set[str],
 ) -> tuple[list[tuple], list[dict]]:
-    """
-    Validate an uploaded DataFrame for bulk batch import.
-    Returns (valid_rows_for_insert, skipped_or_invalid_report).
-    """
+    """Validate an uploaded DataFrame for bulk batch import."""
     valid_rows: list[tuple] = []
     issues: list[dict] = []
     seen_in_file: set[str] = set()
 
     for idx, row in upload_df.iterrows():
-        row_num = int(idx) + 2  # Account for 1-based Excel/CSV row with header
+        row_num = int(idx) + 2
         row_errors: list[str] = []
         issue_type = "Invalid"
 
@@ -799,7 +1207,6 @@ def validate_bulk_csv(
         if not supplier:
             row_errors.append("Missing supplier")
 
-        # Quantity validation (> 0 integer)
         qty_val: Optional[int] = None
         raw_qty = row.get("quantity")
         if pd.isna(raw_qty) or str(raw_qty).strip() == "":
@@ -814,7 +1221,6 @@ def validate_bulk_csv(
             except ValueError:
                 row_errors.append(f"quantity '{raw_qty}' is not a valid integer")
 
-        # Unit price validation (> 0 float)
         price_val: Optional[float] = None
         raw_price = row.get("unit_price")
         if pd.isna(raw_price) or str(raw_price).strip() == "":
@@ -829,7 +1235,6 @@ def validate_bulk_csv(
             except ValueError:
                 row_errors.append(f"unit_price '{raw_price}' is not a valid number")
 
-        # Date validation (expiry_date > manufacture_date)
         mfg_dt: Optional[date] = None
         exp_dt: Optional[date] = None
         raw_mfg = row.get("manufacture_date")
@@ -884,6 +1289,194 @@ def validate_bulk_csv(
     return valid_rows, issues
 
 
+# ---------------------------------------------------------------------------
+# PDF Compliance Report Builder (fpdf2)
+# ---------------------------------------------------------------------------
+def _pdf_safe(text: object) -> str:
+    """Convert Unicode symbols to Latin-1 safe text for core PDF fonts."""
+    s = str(text)
+    replacements = {
+        "₹": "INR ",
+        "≤": "<=",
+        "≥": ">=",
+        "→": "->",
+        "—": "-",
+        "–": "-",
+        "·": "|",
+        "’": "'",
+        "“": '"',
+        "”": '"',
+    }
+    for src, dst in replacements.items():
+        s = s.replace(src, dst)
+    return s.encode("latin-1", "replace").decode("latin-1")
+
+
+def _format_inr_ascii(value: float) -> str:
+    """Format INR currency cleanly without the ₹ glyph for core PDF fonts."""
+    return _pdf_safe(format_inr(value))
+
+
+def build_compliance_pdf(
+    df_all: pd.DataFrame,
+    action_df: pd.DataFrame,
+    warning_days: int,
+    low_stock_threshold: int,
+) -> bytes:
+    """Generate a formatted PharmaTrack Compliance & Expiry Risk PDF report."""
+    pdf = FPDF(orientation="L", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=14)
+    pdf.add_page()
+
+    # Header banner
+    pdf.set_fill_color(11, 58, 99)
+    pdf.rect(10, 10, 277, 22, style="F")
+    pdf.set_xy(15, 13.5)
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.set_text_color(255, 255, 255)
+    pdf.cell(0, 7, "PharmaTrack - Compliance & Expiry Risk Report", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(15)
+    pdf.set_font("Helvetica", "", 9.5)
+    pdf.set_text_color(220, 235, 248)
+    pdf.cell(
+        0,
+        6,
+        _pdf_safe(
+            f"Generated: {datetime.now().strftime('%d %b %Y %H:%M')}  |  "
+            f"Low Stock Threshold: <{low_stock_threshold} units  |  "
+            f"Warning Window: <= {warning_days} days"
+        ),
+        new_x="LMARGIN",
+        new_y="NEXT",
+    )
+
+    # KPI Summary Cards
+    total_batches = len(df_all)
+    total_value = float(df_all["total_value"].sum()) if not df_all.empty else 0.0
+    value_at_risk = float(action_df["total_value"].sum()) if not action_df.empty else 0.0
+    expired_count = int((df_all["expiry_status"] == STATUS_EXPIRED).sum()) if not df_all.empty else 0
+    critical_count = int((df_all["expiry_status"] == STATUS_CRITICAL).sum()) if not df_all.empty else 0
+    quarantined_count = int((df_all["quarantined"] == 1).sum()) if not df_all.empty else 0
+
+    kpis = [
+        ("TOTAL BATCHES", str(total_batches), (15, 76, 129)),
+        ("TOTAL INVENTORY VALUE", _format_inr_ascii(total_value), (13, 148, 136)),
+        ("VALUE AT RISK", _format_inr_ascii(value_at_risk), (217, 119, 6)),
+        (
+            "EXPIRED / CRITICAL / QUARANTINED",
+            f"{expired_count} / {critical_count} / {quarantined_count}",
+            (220, 38, 38),
+        ),
+    ]
+
+    pdf.ln(9)
+    card_w = 66.25
+    gap = 4.0
+    start_x = 10.0
+    y_top = pdf.get_y()
+    for i, (label, value, color) in enumerate(kpis):
+        x = start_x + i * (card_w + gap)
+        pdf.set_fill_color(248, 250, 252)
+        pdf.set_draw_color(226, 232, 240)
+        pdf.rect(x, y_top, card_w, 19, style="DF")
+        pdf.set_fill_color(*color)
+        pdf.rect(x, y_top, card_w, 2.2, style="F")
+        pdf.set_xy(x + 3, y_top + 4)
+        pdf.set_font("Helvetica", "B", 7.2)
+        pdf.set_text_color(100, 116, 139)
+        pdf.cell(card_w - 6, 4, _pdf_safe(label))
+        pdf.set_xy(x + 3, y_top + 9.5)
+        pdf.set_font("Helvetica", "B", 11.5)
+        pdf.set_text_color(15, 23, 42)
+        pdf.cell(card_w - 6, 6.5, _pdf_safe(value))
+
+    pdf.set_y(y_top + 25)
+
+    # Action Required Table
+    pdf.set_font("Helvetica", "B", 11.5)
+    pdf.set_text_color(15, 23, 42)
+    pdf.cell(
+        0,
+        7,
+        _pdf_safe(
+            f"Action Required Batches ({len(action_df)} records - Expired, Critical, Quarantined, or Low Stock)"
+        ),
+        new_x="LMARGIN",
+        new_y="NEXT",
+    )
+    pdf.ln(1.5)
+
+    headers = [
+        ("Batch Code", 28),
+        ("Medicine Name", 62),
+        ("Category", 30),
+        ("Qty", 18),
+        ("Value (INR)", 32),
+        ("Expiry Date", 27),
+        ("Days Left", 20),
+        ("Status", 30),
+        ("Supplier", 30),
+    ]
+
+    def _draw_table_header() -> None:
+        pdf.set_fill_color(15, 76, 129)
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("Helvetica", "B", 8.2)
+        for text, width in headers:
+            pdf.cell(width, 7.5, text, border=1, align="C", fill=True)
+        pdf.ln()
+
+    if action_df.empty:
+        pdf.set_font("Helvetica", "I", 10)
+        pdf.set_text_color(13, 148, 136)
+        pdf.cell(0, 10, "All batches are compliant and above threshold levels.")
+    else:
+        _draw_table_header()
+        pdf.set_font("Helvetica", "", 7.9)
+        for row_idx, (_, row) in enumerate(action_df.iterrows()):
+            if pdf.get_y() > 186:
+                pdf.add_page()
+                _draw_table_header()
+                pdf.set_font("Helvetica", "", 7.9)
+
+            if row_idx % 2 == 1:
+                pdf.set_fill_color(244, 247, 251)
+            else:
+                pdf.set_fill_color(255, 255, 255)
+            pdf.set_text_color(15, 23, 42)
+
+            vals = [
+                (_pdf_safe(row["batch_code"]), "L"),
+                (_pdf_safe(str(row["medicine_name"])[:34]), "L"),
+                (_pdf_safe(row["category"]), "L"),
+                (f"{int(row['quantity']):,}", "R"),
+                (_pdf_safe(f"{float(row['total_value']):,.2f}"), "R"),
+                (_pdf_safe(row["expiry_date"]), "C"),
+                (f"{int(row['days_left']):+d}", "C"),
+                (_pdf_safe(row["status"]), "C"),
+                (_pdf_safe(str(row["supplier"])[:17]), "L"),
+            ]
+            for (val, align), (_, width) in zip(vals, headers):
+                pdf.cell(width, 6.8, val, border=1, align=align, fill=True)
+            pdf.ln()
+
+    # Footer note
+    pdf.ln(5)
+    pdf.set_font("Helvetica", "I", 8)
+    pdf.set_text_color(100, 116, 139)
+    pdf.cell(
+        0,
+        5,
+        "PharmaTrack Batch & Expiry Inventory Management System - Confidential Internal Compliance Report",
+    )
+
+    output = pdf.output()
+    return bytes(output) if isinstance(output, (bytes, bytearray)) else output.encode("latin-1")
+
+
+# ---------------------------------------------------------------------------
+# Formatting & Styling Helpers
+# ---------------------------------------------------------------------------
 def format_inr(value: float) -> str:
     """Format a number in Indian Rupee (INR) grouping, e.g., ₹1,23,456.78."""
     neg = value < 0
@@ -908,6 +1501,8 @@ def format_inr(value: float) -> str:
 def make_status_styler(warning_label: str, safe_label: str):
     """Build a cell styler function matching active status labels."""
     def _style(val: str) -> str:
+        if val == STATUS_QUARANTINED:
+            return "background-color: #F3E8FF; color: #6B21A8; font-weight: 700;"
         if val == STATUS_EXPIRED:
             return "background-color: #FEE2E2; color: #991B1B; font-weight: 700;"
         if val == STATUS_CRITICAL:
@@ -931,15 +1526,17 @@ def make_stock_styler(low_stock_threshold: int):
 
 def style_action_cell(val: str) -> str:
     """Return CSS styles for Audit Log action badges."""
-    if val == "ADD":
-        return "background-color: #CCFBF1; color: #115E59; font-weight: 700;"
-    if val == "UPDATE":
-        return "background-color: #DBEAFE; color: #1E40AF; font-weight: 700;"
-    if val == "DELETE":
-        return "background-color: #FEE2E2; color: #991B1B; font-weight: 700;"
-    if val == "BULK_UPLOAD":
-        return "background-color: #FEF3C7; color: #92400E; font-weight: 700;"
-    return ""
+    styles = {
+        "ADD": "background-color: #CCFBF1; color: #115E59; font-weight: 700;",
+        "UPDATE": "background-color: #DBEAFE; color: #1E40AF; font-weight: 700;",
+        "DELETE": "background-color: #FEE2E2; color: #991B1B; font-weight: 700;",
+        "BULK_UPLOAD": "background-color: #FEF3C7; color: #92400E; font-weight: 700;",
+        "DISPATCH": "background-color: #E0F2FE; color: #075985; font-weight: 700;",
+        "QUARANTINE": "background-color: #F3E8FF; color: #6B21A8; font-weight: 700;",
+        "RELEASE_QUARANTINE": "background-color: #DCFCE7; color: #166534; font-weight: 700;",
+        "PDF_EXPORT": "background-color: #E2E8F0; color: #334155; font-weight: 700;",
+    }
+    return styles.get(val, "")
 
 
 def render_header(title: str, subtitle: str, badge_text: Optional[str] = None) -> None:
@@ -972,10 +1569,53 @@ def kpi_card(label: str, value: str, subtext: str, accent: str) -> str:
     """
 
 
+def build_12_month_forecast(df_all: pd.DataFrame) -> pd.DataFrame:
+    """Compute INR stock value expiring in each of the next 12 calendar months."""
+    today = date.today()
+    first_of_month = date(today.year, today.month, 1)
+    month_periods = pd.period_range(start=first_of_month, periods=12, freq="M")
+    forecast = pd.DataFrame(
+        {
+            "period": month_periods,
+            "month_label": [p.strftime("%b %Y") for p in month_periods],
+        }
+    )
+
+    if df_all.empty:
+        forecast["expiring_value"] = 0.0
+        forecast["batch_count"] = 0
+        return forecast
+
+    active = df_all[df_all["days_left"] >= 0].copy()
+    if active.empty:
+        forecast["expiring_value"] = 0.0
+        forecast["batch_count"] = 0
+        return forecast
+
+    active["period"] = pd.to_datetime(active["expiry_date"], errors="coerce").dt.to_period("M")
+    grouped = (
+        active.groupby("period", as_index=False)
+        .agg(expiring_value=("total_value", "sum"), batch_count=("id", "count"))
+    )
+    merged = forecast.merge(grouped, on="period", how="left")
+    merged["expiring_value"] = merged["expiring_value"].fillna(0.0).round(2)
+    merged["batch_count"] = merged["batch_count"].fillna(0).astype(int)
+    return merged
+
+
 # ---------------------------------------------------------------------------
-# Initialize Database on Startup
+# Initialize Database & Enforce RBAC Login Gate
 # ---------------------------------------------------------------------------
 init_db()
+
+if not st.session_state.get("authenticated", False):
+    render_login_screen()
+    st.stop()
+
+current_user = str(st.session_state.get("username", "unknown"))
+current_role = str(st.session_state.get("role", "Staff"))
+is_admin = current_role == "Admin"
+
 df_raw = load_batches()
 
 # ---------------------------------------------------------------------------
@@ -991,41 +1631,82 @@ with st.sidebar:
         """,
         unsafe_allow_html=True,
     )
+
+    role_badge_color = "#0D9488" if is_admin else "#0284C7"
+    st.markdown(
+        f"""
+        <div style="background: rgba(255,255,255,0.10); border: 1px solid rgba(255,255,255,0.18); border-radius: 10px; padding: 0.6rem 0.85rem; margin-bottom: 0.6rem; font-size: 0.82rem;">
+            <div style="color:#FFFFFF; font-weight:700;">👤 {current_user}</div>
+            <div style="margin-top:0.15rem;">
+                <span style="background:{role_badge_color}; color:#FFFFFF; padding:0.12rem 0.5rem; border-radius:999px; font-size:0.72rem; font-weight:600;">{current_role}</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    if st.button("🚪 Logout", width="stretch", key="sidebar_logout"):
+        for key in ["authenticated", "username", "role", "last_added_qr"]:
+            st.session_state.pop(key, None)
+        st.rerun()
+
     st.divider()
+
+    nav_options = (
+        [
+            "Dashboard",
+            "Inventory Table",
+            "FEFO Dispatch",
+            "Add New Batch",
+            "Manage & Update",
+            "Restock Orders",
+            "Audit Log",
+        ]
+        if is_admin
+        else [
+            "Dashboard",
+            "Inventory Table",
+            "FEFO Dispatch",
+            "Add New Batch",
+        ]
+    )
 
     page = st.radio(
         "Navigation",
-        options=[
-            "Dashboard",
-            "Inventory Table",
-            "Add New Batch",
-            "Manage & Update",
-            "Audit Log",
-        ],
+        options=nav_options,
         label_visibility="collapsed",
     )
 
     st.divider()
 
-    with st.expander("Alert Settings", expanded=False):
-        low_stock_threshold = st.slider(
-            "Low Stock Threshold (units)",
-            min_value=10,
-            max_value=200,
-            value=DEFAULT_LOW_STOCK_THRESHOLD,
-            step=10,
-        )
-        warning_days = st.slider(
-            "Warning Expiry Window (days)",
-            min_value=45,
-            max_value=180,
-            value=DEFAULT_WARNING_DAYS,
-            step=15,
-        )
+    if is_admin:
+        with st.expander("Alert Settings", expanded=False):
+            low_stock_threshold = st.slider(
+                "Low Stock Threshold (units)",
+                min_value=10,
+                max_value=200,
+                value=DEFAULT_LOW_STOCK_THRESHOLD,
+                step=10,
+            )
+            warning_days = st.slider(
+                "Warning Expiry Window (days)",
+                min_value=45,
+                max_value=180,
+                value=DEFAULT_WARNING_DAYS,
+                step=15,
+            )
+    else:
+        low_stock_threshold = DEFAULT_LOW_STOCK_THRESHOLD
+        warning_days = DEFAULT_WARNING_DAYS
 
     # Compute dynamic labels, colors, and enriched inventory DataFrame
     _, _, STATUS_WARNING, STATUS_SAFE = get_status_labels(warning_days)
-    STATUS_ORDER = [STATUS_EXPIRED, STATUS_CRITICAL, STATUS_WARNING, STATUS_SAFE]
+    STATUS_ORDER = [
+        STATUS_EXPIRED,
+        STATUS_CRITICAL,
+        STATUS_WARNING,
+        STATUS_SAFE,
+        STATUS_QUARANTINED,
+    ]
     STATUS_COLORS = get_status_colors(STATUS_WARNING, STATUS_SAFE)
     style_status_cell = make_status_styler(STATUS_WARNING, STATUS_SAFE)
     style_stock_cell = make_stock_styler(low_stock_threshold)
@@ -1036,18 +1717,20 @@ with st.sidebar:
 
     # Quick live snapshot in sidebar
     if not df_all.empty:
-        n_exp = int((df_all["status"] == STATUS_EXPIRED).sum())
-        n_crit = int((df_all["status"] == STATUS_CRITICAL).sum())
-        n_warn = int((df_all["status"] == STATUS_WARNING).sum())
-        n_low = int((df_all["quantity"] < low_stock_threshold).sum())
+        n_exp = int((df_all["expiry_status"] == STATUS_EXPIRED).sum())
+        n_crit = int((df_all["expiry_status"] == STATUS_CRITICAL).sum())
+        n_warn = int((df_all["expiry_status"] == STATUS_WARNING).sum())
+        n_quar = int((df_all["quarantined"] == 1).sum())
+        n_low = int(((df_all["quantity"] < low_stock_threshold) & (df_all["quarantined"] == 0)).sum())
         st.markdown(
             f"""
             <div style="background: rgba(255,255,255,0.08); border-radius: 10px; padding: 0.75rem 0.9rem; font-size: 0.82rem;">
                 <div style="font-weight: 700; margin-bottom: 0.45rem; color: #FFFFFF;">Live Alerts Snapshot</div>
-                <div style="margin-bottom: 0.25rem;">🔴 Expired: <strong>{n_exp}</strong></div>
-                <div style="margin-bottom: 0.25rem;">🟠 Critical (≤{CRITICAL_DAYS}d): <strong>{n_crit}</strong></div>
-                <div style="margin-bottom: 0.25rem;">🟡 Warning (≤{warning_days}d): <strong>{n_warn}</strong></div>
-                <div>🟣 Low Stock (&lt;{low_stock_threshold}): <strong>{n_low}</strong></div>
+                <div style="margin-bottom: 0.22rem;">🔴 Expired: <strong>{n_exp}</strong></div>
+                <div style="margin-bottom: 0.22rem;">🟠 Critical (≤{CRITICAL_DAYS}d): <strong>{n_crit}</strong></div>
+                <div style="margin-bottom: 0.22rem;">🟡 Warning (≤{warning_days}d): <strong>{n_warn}</strong></div>
+                <div style="margin-bottom: 0.22rem;">🟣 Quarantined: <strong>{n_quar}</strong></div>
+                <div>📦 Low Stock (&lt;{low_stock_threshold}): <strong>{n_low}</strong></div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1070,7 +1753,7 @@ with st.sidebar:
 if page == "Dashboard":
     render_header(
         "Executive Inventory Dashboard",
-        "Real-time overview of pharmaceutical batch health, expiry risk, and stock valuation.",
+        "Real-time overview of pharmaceutical batch health, expiry risk, 12-month forecast, and compliance reporting.",
         f"{len(df_all)} Active Records",
     )
 
@@ -1081,13 +1764,66 @@ if page == "Dashboard":
     total_batches = len(df_all)
     total_units = int(df_all["quantity"].sum())
     total_value = float(df_all["total_value"].sum())
-    expiring_soon_df = df_all[df_all["status"].isin([STATUS_CRITICAL, STATUS_WARNING])]
+    expiring_soon_df = df_all[df_all["expiry_status"].isin([STATUS_CRITICAL, STATUS_WARNING])]
     expiring_soon_count = len(expiring_soon_df)
-    expired_count = int((df_all["status"] == STATUS_EXPIRED).sum())
-    low_stock_count = int((df_all["quantity"] < low_stock_threshold).sum())
-    alerts_total = int(
-        ((df_all["status"] == STATUS_EXPIRED) | (df_all["quantity"] < low_stock_threshold)).sum()
+    expired_count = int((df_all["expiry_status"] == STATUS_EXPIRED).sum())
+    quarantined_count = int((df_all["quarantined"] == 1).sum())
+    low_stock_count = int(
+        ((df_all["quantity"] < low_stock_threshold) & (df_all["quarantined"] == 0)).sum()
     )
+    alerts_total = int(
+        (
+            (df_all["expiry_status"] == STATUS_EXPIRED)
+            | (df_all["quarantined"] == 1)
+            | (df_all["quantity"] < low_stock_threshold)
+        ).sum()
+    )
+
+    # Action Required dataset (computed early so PDF export button can include it)
+    action_df = df_all[
+        df_all["expiry_status"].isin([STATUS_EXPIRED, STATUS_CRITICAL])
+        | (df_all["quarantined"] == 1)
+        | (df_all["quantity"] < low_stock_threshold)
+    ].copy()
+    action_df = action_df.sort_values(["days_left", "quantity"], ascending=[True, True])
+
+    # PDF Compliance Report One-Click Export Bar
+    def _log_pdf_export() -> None:
+        log_audit_event(
+            action="PDF_EXPORT",
+            batch_code="REPORT",
+            details=(
+                f"Exported PDF Compliance Report | Total Batches: {total_batches} | "
+                f"Action Required Rows: {len(action_df)} | Value at Risk: ₹{float(action_df['total_value'].sum()):,.2f}"
+            ),
+        )
+
+    pdf_col_info, pdf_col_btn = st.columns([2.8, 1.2], vertical_alignment="center")
+    with pdf_col_info:
+        st.markdown(
+            "<div style='font-size:0.86rem; color:#475569;'>"
+            "Need an audit-ready snapshot? Download a formatted PDF summary containing KPIs and the Action Required table."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+    with pdf_col_btn:
+        pdf_bytes = build_compliance_pdf(
+            df_all=df_all,
+            action_df=action_df,
+            warning_days=warning_days,
+            low_stock_threshold=low_stock_threshold,
+        )
+        st.download_button(
+            label="📄 Generate PDF Compliance Report",
+            data=pdf_bytes,
+            file_name=f"pharmatrack_compliance_report_{date.today().isoformat()}.pdf",
+            mime="application/pdf",
+            type="primary",
+            on_click=_log_pdf_export,
+            width="stretch",
+        )
+
+    st.markdown("<div style='height: 0.75rem;'></div>", unsafe_allow_html=True)
 
     # 4 KPI Cards
     c1, c2, c3, c4 = st.columns(4, gap="medium")
@@ -1096,7 +1832,7 @@ if page == "Dashboard":
             kpi_card(
                 "Total Batches",
                 f"{total_batches}",
-                f"{total_units:,} total units across {df_all['category'].nunique()} categories",
+                f"{total_units:,} total units · {quarantined_count} Quarantined",
                 "#0F4C81",
             ),
             unsafe_allow_html=True,
@@ -1116,7 +1852,7 @@ if page == "Dashboard":
             kpi_card(
                 f"Expiring Soon (≤ {warning_days} Days)",
                 f"{expiring_soon_count}",
-                f"{int((df_all['status'] == STATUS_CRITICAL).sum())} Critical · {int((df_all['status'] == STATUS_WARNING).sum())} Warning",
+                f"{int((df_all['expiry_status'] == STATUS_CRITICAL).sum())} Critical · {int((df_all['expiry_status'] == STATUS_WARNING).sum())} Warning",
                 "#D97706",
             ),
             unsafe_allow_html=True,
@@ -1124,9 +1860,9 @@ if page == "Dashboard":
     with c4:
         st.markdown(
             kpi_card(
-                "Expired / Low Stock Alerts",
+                "Expired / Quarantined / Low",
                 f"{alerts_total}",
-                f"{expired_count} Expired · {low_stock_count} Low Stock (<{low_stock_threshold})",
+                f"{expired_count} Exp · {quarantined_count} Quar · {low_stock_count} Low (<{low_stock_threshold})",
                 "#DC2626",
             ),
             unsafe_allow_html=True,
@@ -1134,7 +1870,7 @@ if page == "Dashboard":
 
     st.markdown("<div style='height: 1.15rem;'></div>", unsafe_allow_html=True)
 
-    # Interactive Plotly Charts Row
+    # Interactive Plotly Charts Row 1
     chart_left, chart_right = st.columns([1.35, 1], gap="medium")
 
     with chart_left:
@@ -1191,15 +1927,18 @@ if page == "Dashboard":
         st.markdown(
             f"""
             <div class="pt-card">
-                <div class="pt-section-title">Batch Expiry Status Breakdown</div>
-                <div class="pt-section-sub">Distribution using active {warning_days}-day warning window</div>
+                <div class="pt-section-title">Batch Status Breakdown</div>
+                <div class="pt-section-sub">Active {warning_days}-day warning window &amp; quarantine holds</div>
             """,
             unsafe_allow_html=True,
         )
+        active_order = [
+            s for s in STATUS_ORDER if (s != STATUS_QUARANTINED or (df_all["status"] == s).any())
+        ]
         status_counts = (
             df_all["status"]
             .value_counts()
-            .reindex(STATUS_ORDER, fill_value=0)
+            .reindex(active_order, fill_value=0)
             .reset_index()
         )
         status_counts.columns = ["status", "count"]
@@ -1246,20 +1985,62 @@ if page == "Dashboard":
         st.plotly_chart(fig_pie, width="stretch")
         st.markdown("</div>", unsafe_allow_html=True)
 
-    # Action Required Table (Expired, Critical, or Low Stock batches)
-    action_df = df_all[
-        df_all["status"].isin([STATUS_EXPIRED, STATUS_CRITICAL])
-        | (df_all["quantity"] < low_stock_threshold)
-    ].copy()
-    action_df = action_df.sort_values(["days_left", "quantity"], ascending=[True, True])
+    # 12-Month Expiry Value Forecast Chart
+    st.markdown(
+        """
+        <div class="pt-card">
+            <div class="pt-section-title">12-Month Expiry Value Forecast (INR)</div>
+            <div class="pt-section-sub">Projected stock value (Quantity × Unit Price) expiring in each of the next 12 months</div>
+        """,
+        unsafe_allow_html=True,
+    )
+    forecast_df = build_12_month_forecast(df_all)
+    fig_forecast = px.bar(
+        forecast_df,
+        x="month_label",
+        y="expiring_value",
+        custom_data=["batch_count"],
+        color="expiring_value",
+        color_continuous_scale=["#CCFBF1", "#0D9488", "#0F4C81"],
+        labels={"month_label": "Expiry Month", "expiring_value": "Expiring Value (₹)"},
+    )
+    fig_forecast.update_traces(
+        text=[
+            f"₹{v/1000:.1f}k" if v >= 1000 else (f"₹{v:.0f}" if v > 0 else "")
+            for v in forecast_df["expiring_value"]
+        ],
+        textposition="outside",
+        hovertemplate=(
+            "<b>%{x}</b><br>"
+            "Expiring Value: ₹%{y:,.2f}<br>"
+            "Batches: %{customdata[0]}<extra></extra>"
+        ),
+    )
+    fig_forecast.update_layout(
+        height=310,
+        coloraxis_showscale=False,
+        margin=dict(l=16, r=16, t=22, b=18),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        xaxis=dict(title="", showgrid=False, tickfont=dict(size=11, color="#334155")),
+        yaxis=dict(
+            title="INR (₹)",
+            gridcolor="#E2E8F0",
+            zeroline=False,
+            tickfont=dict(size=11, color="#475569"),
+        ),
+    )
+    st.plotly_chart(fig_forecast, width="stretch")
+    st.markdown("</div>", unsafe_allow_html=True)
 
+    # Action Required Table
     st.markdown(
         f"""
         <div class="pt-card">
-            <div class="pt-section-title">🚨 Action Required — Expired, Critical &amp; Low Stock Batches</div>
+            <div class="pt-section-title">🚨 Action Required — Expired, Critical, Quarantined &amp; Low Stock Batches</div>
             <div class="pt-section-sub">
                 Immediate review needed for <strong>{len(action_df)}</strong> batch(es) past expiry, expiring within {CRITICAL_DAYS} days,
-                or below <strong>{low_stock_threshold}</strong> units.
+                quarantined, or below <strong>{low_stock_threshold}</strong> units.
                 Value at risk: <strong>{format_inr(float(action_df['total_value'].sum()))}</strong>
             </div>
         """,
@@ -1268,7 +2049,7 @@ if page == "Dashboard":
 
     if action_df.empty:
         st.success(
-            f"All batches are beyond the {CRITICAL_DAYS}-day critical threshold and above {low_stock_threshold} units."
+            f"All batches are beyond the {CRITICAL_DAYS}-day critical threshold, active, and above {low_stock_threshold} units."
         )
     else:
         display_action = action_df[
@@ -1323,7 +2104,7 @@ if page == "Dashboard":
 elif page == "Inventory Table":
     render_header(
         "Complete Batch Inventory",
-        "Search, filter, inspect computed shelf-life statuses, and export customized CSV reports.",
+        "Search, filter, inspect computed shelf-life and quarantine statuses, and export customized CSV reports.",
         "Live SQLite View",
     )
 
@@ -1331,7 +2112,6 @@ elif page == "Inventory Table":
         st.info("No batches found in the database.")
         st.stop()
 
-    # Filter bar
     with st.container():
         f1, f2, f3, f4 = st.columns([2.1, 1.2, 1.2, 1.0], gap="small")
         with f1:
@@ -1344,7 +2124,7 @@ elif page == "Inventory Table":
             selected_category = st.selectbox("Category", cat_options)
         with f3:
             status_options = ["All Statuses"] + STATUS_ORDER
-            selected_status = st.selectbox("Expiry Status", status_options)
+            selected_status = st.selectbox("Status", status_options)
         with f4:
             low_stock_only = st.checkbox(
                 f"Low Stock (<{low_stock_threshold})", value=False
@@ -1369,7 +2149,6 @@ elif page == "Inventory Table":
     if low_stock_only:
         filtered = filtered[filtered["quantity"] < low_stock_threshold]
 
-    # Status legend + summary + CSV download
     m1, m2 = st.columns([2.2, 1], vertical_alignment="center")
     with m1:
         st.markdown(
@@ -1379,6 +2158,7 @@ elif page == "Inventory Table":
                 <span class="status-pill pill-critical">Critical (≤{CRITICAL_DAYS}d)</span>
                 <span class="status-pill pill-warning">Warning (≤{warning_days}d)</span>
                 <span class="status-pill pill-safe">Safe (&gt;{warning_days}d)</span>
+                <span class="status-pill pill-quarantined">Quarantined</span>
                 <span class="status-pill pill-low">Low Stock (&lt;{low_stock_threshold})</span>
             </div>
             <div style="font-size: 0.85rem; color: #475569; margin-bottom: 0.6rem;">
@@ -1459,7 +2239,164 @@ elif page == "Inventory Table":
 
 
 # ---------------------------------------------------------------------------
-# PAGE 3: ADD NEW BATCH (Single Entry & Bulk CSV Upload)
+# PAGE 3: FEFO DISPATCH
+# ---------------------------------------------------------------------------
+elif page == "FEFO Dispatch":
+    render_header(
+        "FEFO Stock Dispatch",
+        "First-Expired, First-Out allocation engine — automatically prioritizes earliest-expiring eligible stock and excludes expired or quarantined batches.",
+        "FEFO Engine",
+    )
+
+    if df_all.empty:
+        st.info("No batches available in inventory.")
+        st.stop()
+
+    eligible_all = df_all[
+        (df_all["days_left"] >= 0)
+        & (df_all["quarantined"] == 0)
+        & (df_all["quantity"] > 0)
+    ].copy()
+
+    if eligible_all.empty:
+        st.warning(
+            "No eligible non-expired, non-quarantined batches with positive stock are currently available for dispatch."
+        )
+        st.stop()
+
+    med_availability = (
+        eligible_all.groupby("medicine_name", as_index=False)
+        .agg(available_units=("quantity", "sum"), batch_count=("id", "count"))
+        .sort_values("medicine_name")
+    )
+    med_names = med_availability["medicine_name"].tolist()
+    avail_map = {
+        r["medicine_name"]: (int(r["available_units"]), int(r["batch_count"]))
+        for _, r in med_availability.iterrows()
+    }
+
+    st.markdown('<div class="pt-card">', unsafe_allow_html=True)
+    d1, d2 = st.columns([2, 1])
+    with d1:
+        selected_med = st.selectbox(
+            "Select Medicine Name",
+            options=med_names,
+            format_func=lambda m: f"{m}  ({avail_map[m][0]:,} units across {avail_map[m][1]} eligible batch(es))",
+        )
+    max_avail, eligible_batch_count = avail_map[selected_med]
+    with d2:
+        dispatch_qty = st.number_input(
+            "Quantity to Dispatch (Units)",
+            min_value=1,
+            step=1,
+            value=min(25, max_avail),
+        )
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    # Check if any batches of this medicine were excluded due to expiry or quarantine
+    excluded_df = df_all[
+        (df_all["medicine_name"] == selected_med)
+        & ((df_all["days_left"] < 0) | (df_all["quarantined"] == 1))
+    ]
+    if not excluded_df.empty:
+        st.info(
+            f"Note: **{len(excluded_df)}** batch(es) of **{selected_med}** are automatically excluded from FEFO dispatch "
+            "because they are **expired** or **quarantined**."
+        )
+
+    med_eligible = eligible_all[eligible_all["medicine_name"] == selected_med]
+    allocations, shortfall = compute_fefo_plan(med_eligible, int(dispatch_qty))
+
+    total_dispatch_value = sum(a["dispatch_value"] for a in allocations)
+    k1, k2, k3 = st.columns(3, gap="medium")
+    with k1:
+        st.markdown(
+            kpi_card(
+                "Eligible Stock Available",
+                f"{max_avail:,}",
+                f"Across {eligible_batch_count} active batch(es)",
+                "#0F4C81",
+            ),
+            unsafe_allow_html=True,
+        )
+    with k2:
+        st.markdown(
+            kpi_card(
+                "Batches to Deduct",
+                f"{len(allocations)}",
+                "Ordered earliest expiry first (FEFO)",
+                "#0D9488",
+            ),
+            unsafe_allow_html=True,
+        )
+    with k3:
+        st.markdown(
+            kpi_card(
+                "Dispatch Value (INR)",
+                format_inr(total_dispatch_value),
+                f"{int(dispatch_qty) - shortfall:,} units allocated",
+                "#0284C7",
+            ),
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("<div style='height: 0.9rem;'></div>", unsafe_allow_html=True)
+    st.markdown("#### Live FEFO Deduction Preview")
+
+    preview_df = pd.DataFrame(allocations).rename(
+        columns={
+            "batch_code": "Batch Code",
+            "medicine_name": "Medicine Name",
+            "expiry_date": "Expiry Date",
+            "days_left": "Days Left",
+            "available_qty": "Available Qty",
+            "deduct_qty": "Qty to Deduct",
+            "remaining_qty": "Remaining Qty",
+            "unit_price": "Unit Price (₹)",
+            "dispatch_value": "Line Value (₹)",
+        }
+    )
+    st.dataframe(
+        preview_df.style.format(
+            {
+                "Days Left": "{:+d}",
+                "Available Qty": "{:,}",
+                "Qty to Deduct": "{:,}",
+                "Remaining Qty": "{:,}",
+                "Unit Price (₹)": "₹{:,.2f}",
+                "Line Value (₹)": "₹{:,.2f}",
+            }
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+
+    if shortfall > 0:
+        st.error(
+            f"Insufficient eligible stock! You requested **{int(dispatch_qty):,}** units, "
+            f"but only **{max_avail:,}** eligible units are available (shortfall: **{shortfall:,}** units)."
+        )
+
+    confirm_dispatch = st.button(
+        f"✅ Confirm FEFO Dispatch ({int(dispatch_qty):,} units)",
+        type="primary",
+        disabled=shortfall > 0 or len(allocations) == 0,
+        width="stretch",
+    )
+    if confirm_dispatch:
+        try:
+            execute_fefo_dispatch(allocations, selected_med)
+            st.toast(
+                f"Dispatched {int(dispatch_qty):,} units of {selected_med} via FEFO!",
+                icon="✅",
+            )
+            st.rerun()
+        except ValueError as exc:
+            st.error(str(exc))
+
+
+# ---------------------------------------------------------------------------
+# PAGE 4: ADD NEW BATCH (Single Entry & Bulk CSV Upload)
 # ---------------------------------------------------------------------------
 elif page == "Add New Batch":
     render_header(
@@ -1470,7 +2407,6 @@ elif page == "Add New Batch":
 
     tab_single, tab_bulk = st.tabs(["Single Entry", "Bulk CSV Upload"])
 
-    # --- TAB 1: Single Entry ---
     with tab_single:
         with st.form("add_batch_form", clear_on_submit=True):
             st.markdown("##### Batch Identification & Classification")
@@ -1576,18 +2512,62 @@ elif page == "Add New Batch":
                         supplier=supplier,
                     )
                     days_remaining = (exp_date - date.today()).days
+                    clean_code = batch_code.strip().upper()
+                    clean_name = medicine_name.strip()
+                    st.session_state["last_added_qr"] = {
+                        "batch_code": clean_code,
+                        "medicine_name": clean_name,
+                        "expiry_date": exp_date.isoformat(),
+                        "quantity": int(quantity),
+                    }
                     st.toast(
-                        f"Batch {batch_code.strip().upper()} added successfully!",
+                        f"Batch {clean_code} added successfully!",
                         icon="✅",
                     )
                     st.success(
-                        f"**Batch `{batch_code.strip().upper()}`** ({medicine_name.strip()}) has been saved to `inventory.db` "
+                        f"**Batch `{clean_code}`** ({clean_name}) has been saved to `inventory.db` "
                         f"and logged in **Audit Log** — Status: **{classify_status(days_remaining, warning_days)}** ({days_remaining:+d} days)."
                     )
                 except sqlite3.IntegrityError:
                     st.error("A batch with that Batch Code already exists.")
 
-    # --- TAB 2: Bulk CSV Upload ---
+        # Display QR label immediately after adding a batch
+        if st.session_state.get("last_added_qr"):
+            qr_info = st.session_state["last_added_qr"]
+            st.markdown("<div style='height: 0.6rem;'></div>", unsafe_allow_html=True)
+            st.markdown("##### 🏷️ Printable Batch QR Label")
+            qr_col_img, qr_col_meta = st.columns([1, 2], vertical_alignment="center")
+            qr_png = generate_qr_label_png(
+                batch_code=qr_info["batch_code"],
+                medicine_name=qr_info["medicine_name"],
+                expiry_date=qr_info["expiry_date"],
+                quantity=int(qr_info["quantity"]),
+            )
+            with qr_col_img:
+                st.image(qr_png, caption=f"Batch {qr_info['batch_code']}", width=240)
+            with qr_col_meta:
+                st.markdown(
+                    f"""
+                    <div class="pt-card">
+                        <div class="pt-section-title">{qr_info['medicine_name']}</div>
+                        <div class="pt-section-sub" style="margin-bottom:0.4rem;">
+                            Batch Code: <strong>{qr_info['batch_code']}</strong> &nbsp;·&nbsp;
+                            Expiry: <strong>{qr_info['expiry_date']}</strong> &nbsp;·&nbsp;
+                            Qty: <strong>{int(qr_info['quantity']):,} units</strong>
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+                st.download_button(
+                    label="📥 Download QR Label (PNG)",
+                    data=qr_png,
+                    file_name=f"qr_label_{qr_info['batch_code']}.png",
+                    mime="image/png",
+                    width="stretch",
+                    key=f"dl_qr_add_{qr_info['batch_code']}",
+                )
+
     with tab_bulk:
         st.markdown(
             f"""
@@ -1644,7 +2624,6 @@ elif page == "Add New Batch":
                 dup_count = sum(1 for i in issues if i["Type"] == "Duplicate")
                 inv_count = sum(1 for i in issues if i["Type"] == "Invalid")
 
-                # Validation preview metrics
                 v1, v2, v3, v4 = st.columns(4)
                 v1.metric("Total Rows Read", len(upload_df))
                 v2.metric("Valid (Ready)", len(valid_rows))
@@ -1662,10 +2641,7 @@ elif page == "Add New Batch":
                         )
 
                 if valid_rows:
-                    preview_df = pd.DataFrame(
-                        valid_rows,
-                        columns=REQUIRED_CSV_COLUMNS,
-                    )
+                    preview_df = pd.DataFrame(valid_rows, columns=REQUIRED_CSV_COLUMNS)
                     with st.expander(
                         f"Preview Valid Rows to Import ({len(valid_rows)})", expanded=False
                     ):
@@ -1698,12 +2674,12 @@ elif page == "Add New Batch":
 
 
 # ---------------------------------------------------------------------------
-# PAGE 4: MANAGE & UPDATE
+# PAGE 5: MANAGE & UPDATE (with Recall / Quarantine Toggle)
 # ---------------------------------------------------------------------------
 elif page == "Manage & Update":
     render_header(
         "Manage & Update Existing Batches",
-        "Adjust stock quantities, update unit pricing or expiry dates, or retire obsolete batch records.",
+        "Adjust stock, update pricing/expiry, toggle recall quarantine holds, or retire obsolete batch records.",
         "Record Control",
     )
 
@@ -1724,8 +2700,8 @@ elif page == "Manage & Update":
     )
 
     record = df_all[df_all["batch_code"] == selected_code].iloc[0]
+    is_quarantined = int(record["quarantined"]) == 1
 
-    # Current batch details card
     st.markdown(
         f"""
         <div class="pt-card">
@@ -1756,9 +2732,8 @@ elif page == "Manage & Update":
         unsafe_allow_html=True,
     )
 
-    col_upd, col_del = st.columns([1.45, 1], gap="large")
+    col_upd, col_side = st.columns([1.45, 1], gap="large")
 
-    # Update Form
     with col_upd:
         st.markdown("#### Update Batch Details")
         current_mfg = date.fromisoformat(str(record["manufacture_date"]))
@@ -1807,8 +2782,59 @@ elif page == "Manage & Update":
                 st.success(f"Batch **`{selected_code}`** updated and logged.")
                 st.rerun()
 
-    # Delete Section with confirmation checkbox
-    with col_del:
+    with col_side:
+        # Quarantine / Recall Control
+        st.markdown("#### Batch Recall / Quarantine")
+        if is_quarantined:
+            st.markdown(
+                """
+                <div class="pt-card" style="border-color: #C084FC; background: #FAF5FF;">
+                    <div style="font-size:0.88rem; color:#6B21A8; font-weight:700; margin-bottom:0.25rem;">
+                        Status: Quarantined (Hold Active)
+                    </div>
+                    <div style="font-size:0.81rem; color:#581C87;">
+                        This batch is excluded from FEFO Dispatch and flagged in alerts.
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            if st.button(
+                "✅ Release from Quarantine",
+                type="primary",
+                width="stretch",
+                key=f"release_{selected_code}",
+            ):
+                set_batch_quarantine(selected_code, quarantined=False)
+                st.toast(f"Released {selected_code} from quarantine.", icon="✅")
+                st.rerun()
+        else:
+            st.markdown(
+                """
+                <div class="pt-card" style="border-color: #CBD5E1; background: #F8FAFC;">
+                    <div style="font-size:0.88rem; color:#0F172A; font-weight:600; margin-bottom:0.25rem;">
+                        Status: Active Inventory
+                    </div>
+                    <div style="font-size:0.81rem; color:#475569;">
+                        Place this batch on recall/quarantine hold to block FEFO dispatch immediately.
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            if st.button(
+                "🚫 Quarantine Batch",
+                type="secondary",
+                width="stretch",
+                key=f"quarantine_{selected_code}",
+            ):
+                set_batch_quarantine(selected_code, quarantined=True)
+                st.toast(f"Batch {selected_code} placed in quarantine.", icon="🚫")
+                st.rerun()
+
+        st.markdown("<div style='height: 0.75rem;'></div>", unsafe_allow_html=True)
+
+        # Delete Section
         st.markdown("#### Delete Batch Record")
         st.markdown(
             """
@@ -1817,8 +2843,7 @@ elif page == "Manage & Update":
                     Permanent Removal
                 </div>
                 <div style="font-size:0.82rem; color:#7F1D1D;">
-                    Deleting a batch permanently removes it from the SQLite database
-                    and records the removal in the Audit Log. This action cannot be undone.
+                    Deleting a batch permanently removes it from SQLite and records it in the Audit Log.
                 </div>
             </div>
             """,
@@ -1831,21 +2856,228 @@ elif page == "Manage & Update":
         if st.button(
             "🗑️ Delete Batch",
             type="secondary",
-            disabled=not confirm_delete,
+            disabled=not confirm_delete or not is_admin,
             width="stretch",
         ):
-            delete_batch(selected_code)
-            st.toast(f"Deleted batch {selected_code}.", icon="🗑️")
-            st.rerun()
+            if not is_admin:
+                st.error("Admin privileges required to delete batches.")
+            else:
+                delete_batch(selected_code)
+                st.toast(f"Deleted batch {selected_code}.", icon="🗑️")
+                st.rerun()
+
+    # Printable QR Code Batch Label section
+    st.markdown("<div style='height: 0.75rem;'></div>", unsafe_allow_html=True)
+    st.markdown("#### 🏷️ Printable QR Code Batch Label")
+    qr_png_manage = generate_qr_label_png(
+        batch_code=str(record["batch_code"]),
+        medicine_name=str(record["medicine_name"]),
+        expiry_date=str(record["expiry_date"]),
+        quantity=int(record["quantity"]),
+    )
+    qm_img, qm_info = st.columns([1, 2.2], vertical_alignment="center")
+    with qm_img:
+        st.image(qr_png_manage, caption=f"Label — {record['batch_code']}", width=250)
+    with qm_info:
+        st.markdown(
+            f"""
+            <div class="pt-card">
+                <div class="pt-section-title">Encoded Payload</div>
+                <div style="font-size:0.84rem; color:#334155; line-height:1.6;">
+                    <strong>Batch Code:</strong> {record['batch_code']}<br/>
+                    <strong>Medicine Name:</strong> {record['medicine_name']}<br/>
+                    <strong>Expiry Date:</strong> {record['expiry_date']}<br/>
+                    <strong>Quantity:</strong> {int(record['quantity']):,} units
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.download_button(
+            label="📥 Download QR Label (PNG)",
+            data=qr_png_manage,
+            file_name=f"qr_label_{record['batch_code']}.png",
+            mime="image/png",
+            width="stretch",
+            key=f"dl_qr_manage_{record['batch_code']}",
+        )
 
 
 # ---------------------------------------------------------------------------
-# PAGE 5: AUDIT LOG
+# PAGE 6: RESTOCK ORDERS
+# ---------------------------------------------------------------------------
+elif page == "Restock Orders":
+    render_header(
+        "Restock & Purchase Order Suggestions",
+        f"Non-quarantined batches below the active low-stock threshold (<{low_stock_threshold} units), grouped by supplier.",
+        f"Target: {2 * low_stock_threshold} Units",
+    )
+
+    restock_df = df_all[
+        (df_all["quarantined"] == 0) & (df_all["quantity"] < low_stock_threshold)
+    ].copy()
+
+    if restock_df.empty:
+        st.success(
+            f"All active (non-quarantined) batches have at least **{low_stock_threshold}** units in stock. No restock orders needed!"
+        )
+        st.stop()
+
+    target_stock = 2 * low_stock_threshold
+    restock_df["target_stock"] = target_stock
+    restock_df["suggested_reorder_qty"] = (target_stock - restock_df["quantity"]).astype(int)
+    restock_df["estimated_po_cost"] = (
+        restock_df["suggested_reorder_qty"] * restock_df["unit_price"]
+    ).round(2)
+    restock_df = restock_df.sort_values(["supplier", "quantity", "expiry_date"])
+
+    supplier_summary = (
+        restock_df.groupby("supplier", as_index=False)
+        .agg(
+            batches=("batch_code", "count"),
+            reorder_units=("suggested_reorder_qty", "sum"),
+            estimated_cost=("estimated_po_cost", "sum"),
+        )
+        .sort_values("estimated_cost", ascending=False)
+    )
+
+    r1, r2, r3, r4 = st.columns(4, gap="medium")
+    with r1:
+        st.markdown(
+            kpi_card(
+                "Batches to Reorder",
+                f"{len(restock_df)}",
+                f"Active batches < {low_stock_threshold} units",
+                "#0F4C81",
+            ),
+            unsafe_allow_html=True,
+        )
+    with r2:
+        st.markdown(
+            kpi_card(
+                "Suppliers Affected",
+                f"{len(supplier_summary)}",
+                "Distinct PO vendors",
+                "#0284C7",
+            ),
+            unsafe_allow_html=True,
+        )
+    with r3:
+        st.markdown(
+            kpi_card(
+                "Total Reorder Units",
+                f"{int(restock_df['suggested_reorder_qty'].sum()):,}",
+                f"To restore stock to {target_stock} units",
+                "#0D9488",
+            ),
+            unsafe_allow_html=True,
+        )
+    with r4:
+        st.markdown(
+            kpi_card(
+                "Estimated PO Cost",
+                format_inr(float(restock_df["estimated_po_cost"].sum())),
+                "Projected replenishment spend",
+                "#D97706",
+            ),
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("<div style='height: 1rem;'></div>", unsafe_allow_html=True)
+
+    export_restock = restock_df[
+        [
+            "supplier",
+            "batch_code",
+            "medicine_name",
+            "category",
+            "quantity",
+            "target_stock",
+            "suggested_reorder_qty",
+            "unit_price",
+            "estimated_po_cost",
+            "status",
+        ]
+    ].rename(
+        columns={
+            "supplier": "Supplier",
+            "batch_code": "Batch Code",
+            "medicine_name": "Medicine Name",
+            "category": "Category",
+            "quantity": "Current Qty",
+            "target_stock": "Target Stock (2x)",
+            "suggested_reorder_qty": "Suggested Reorder Qty",
+            "unit_price": "Unit Price (INR)",
+            "estimated_po_cost": "Estimated PO Cost (INR)",
+            "status": "Status",
+        }
+    )
+
+    st.download_button(
+        label="📥 Download Restock CSV",
+        data=export_restock.to_csv(index=False).encode("utf-8"),
+        file_name=f"pharmatrack_restock_orders_{date.today().isoformat()}.csv",
+        mime="text/csv",
+        width="stretch",
+    )
+
+    st.markdown("<div style='height: 0.65rem;'></div>", unsafe_allow_html=True)
+    st.markdown("#### Supplier PO Summary")
+    sup_display = supplier_summary.rename(
+        columns={
+            "supplier": "Supplier",
+            "batches": "Batches",
+            "reorder_units": "Total Reorder Units",
+            "estimated_cost": "Estimated PO Cost (₹)",
+        }
+    )
+    st.dataframe(
+        sup_display.style.format(
+            {
+                "Total Reorder Units": "{:,}",
+                "Estimated PO Cost (₹)": "₹{:,.2f}",
+            }
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+
+    st.markdown("#### Detailed Reorder Lines by Supplier")
+    for _, sup_row in supplier_summary.iterrows():
+        sup_name = sup_row["supplier"]
+        sup_lines = export_restock[export_restock["Supplier"] == sup_name]
+        with st.expander(
+            f"{sup_name} — {int(sup_row['batches'])} batch(es) · {int(sup_row['reorder_units']):,} units · {format_inr(float(sup_row['estimated_cost']))}",
+            expanded=True,
+        ):
+            st.dataframe(
+                sup_lines.drop(columns=["Supplier"])
+                .style.map(style_status_cell, subset=["Status"])
+                .format(
+                    {
+                        "Current Qty": "{:,}",
+                        "Target Stock (2x)": "{:,}",
+                        "Suggested Reorder Qty": "{:,}",
+                        "Unit Price (INR)": "₹{:,.2f}",
+                        "Estimated PO Cost (INR)": "₹{:,.2f}",
+                    }
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+
+
+# ---------------------------------------------------------------------------
+# PAGE 7: AUDIT LOG
 # ---------------------------------------------------------------------------
 elif page == "Audit Log":
+    if not is_admin:
+        st.error("Access denied. Only **Admin** users can view the Audit Log.")
+        st.stop()
+
     render_header(
         "System Audit & Activity Log",
-        "Chronological trace of every add, update, delete, and bulk CSV upload recorded in SQLite.",
+        "Chronological trace of every add, update, delete, dispatch, quarantine, bulk upload, and PDF export.",
         "Compliance Trail",
     )
 
@@ -1853,11 +3085,11 @@ elif page == "Audit Log":
 
     if df_logs.empty:
         st.info(
-            "No audit events recorded yet. Perform an **Add**, **Bulk CSV Upload**, **Update**, or **Delete** action to populate the activity log."
+            "No audit events recorded yet. Perform an **Add**, **Bulk CSV Upload**, **FEFO Dispatch**, "
+            "**Update**, **Quarantine**, **Delete**, or **PDF Export** action to populate the activity log."
         )
         st.stop()
 
-    # Summary KPI cards for audit counts
     a1, a2, a3, a4 = st.columns(4, gap="medium")
     with a1:
         st.markdown(
@@ -1867,9 +3099,9 @@ elif page == "Audit Log":
     with a2:
         st.markdown(
             kpi_card(
-                "Add / Bulk Uploads",
-                f"{int(df_logs['action'].isin(['ADD', 'BULK_UPLOAD']).sum())}",
-                f"{int((df_logs['action'] == 'ADD').sum())} Single · {int((df_logs['action'] == 'BULK_UPLOAD').sum())} Bulk",
+                "Add / Bulk / Dispatch",
+                f"{int(df_logs['action'].isin(['ADD', 'BULK_UPLOAD', 'DISPATCH']).sum())}",
+                f"{int((df_logs['action'] == 'DISPATCH').sum())} Dispatches · {int((df_logs['action'] == 'BULK_UPLOAD').sum())} Bulk",
                 "#0D9488",
             ),
             unsafe_allow_html=True,
@@ -1877,19 +3109,19 @@ elif page == "Audit Log":
     with a3:
         st.markdown(
             kpi_card(
-                "Updates",
-                f"{int((df_logs['action'] == 'UPDATE').sum())}",
-                "Stock, price, or expiry edits",
-                "#0284C7",
+                "Updates & Quarantine",
+                f"{int(df_logs['action'].isin(['UPDATE', 'QUARANTINE', 'RELEASE_QUARANTINE']).sum())}",
+                f"{int((df_logs['action'] == 'QUARANTINE').sum())} Holds · {int((df_logs['action'] == 'UPDATE').sum())} Edits",
+                "#7C3AED",
             ),
             unsafe_allow_html=True,
         )
     with a4:
         st.markdown(
             kpi_card(
-                "Deletions",
-                f"{int((df_logs['action'] == 'DELETE').sum())}",
-                "Permanently removed batches",
+                "Deletions / Reports",
+                f"{int(df_logs['action'].isin(['DELETE', 'PDF_EXPORT']).sum())}",
+                f"{int((df_logs['action'] == 'DELETE').sum())} Deleted · {int((df_logs['action'] == 'PDF_EXPORT').sum())} PDFs",
                 "#DC2626",
             ),
             unsafe_allow_html=True,
@@ -1897,7 +3129,6 @@ elif page == "Audit Log":
 
     st.markdown("<div style='height: 1rem;'></div>", unsafe_allow_html=True)
 
-    # Filter & export row
     lf1, lf2, lf3 = st.columns([1.2, 2.0, 1.1], vertical_alignment="bottom")
     with lf1:
         action_filter = st.selectbox(
@@ -1918,12 +3149,14 @@ elif page == "Audit Log":
         filtered_logs = filtered_logs[
             filtered_logs["batch_code"].str.lower().str.contains(q, na=False)
             | filtered_logs["details"].str.lower().str.contains(q, na=False)
+            | filtered_logs["username"].str.lower().str.contains(q, na=False)
         ]
 
     export_logs = filtered_logs.rename(
         columns={
             "id": "Log ID",
             "timestamp": "Timestamp",
+            "username": "Username",
             "action": "Action",
             "batch_code": "Batch Code",
             "details": "Details",

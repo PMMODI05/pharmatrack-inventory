@@ -1,28 +1,33 @@
 # PharmaTrack — Batch & Expiry Inventory Management System
 
-A production-ready, single-folder web application built with **Python**, **Streamlit**, and **SQLite** for managing pharmaceutical batches, monitoring shelf-life risks, preventing stockouts, and exporting filtered compliance reports.
+A production-ready, single-folder web application built with **Python**, **Streamlit**, and **SQLite** for pharmaceutical batch tracking, expiry risk management, FEFO dispatch, recall quarantine control, restock purchase order planning, printable QR labels, PDF compliance reporting, and audit logging.
 
 ---
 
-## ✨ Key Features
+## 🏗️ Architecture & Core Capabilities
 
-- **Executive Dashboard**
-  - **4 KPI Metric Cards**: Total Batches, Total Inventory Value (INR / ₹), Expiring Soon (≤ 90 days), and Expired / Low Stock Alerts.
-  - **Interactive Plotly Charts**:
-    - Bar chart of Stock Quantity by Therapeutic Category (with batch count & INR value tooltips).
-    - Donut chart of Batch Expiry Status breakdown (*Safe*, *Warning*, *Critical*, *Expired*).
-  - **Action Required Table**: Dedicated highlight view for *Expired* and *Critical (≤ 30d)* batches with value-at-risk calculation.
-- **Inventory Table**
-  - Real-time search by **Medicine Name**, **Batch Code**, or **Manufacturer**.
-  - Filter by **Category**, **Expiry Status**, and **Low Stock (< 50 units)**.
-  - Automatically computed **Days Left** and color-coded **Status** badges.
-  - One-click **Download Filtered CSV Report** export.
-- **Add New Batch**
-  - Validated entry form (no empty fields, quantity > 0, unit price > 0, expiry date > manufacture date, unique batch code check).
-  - Immediate SQLite persistence with confirmation toast notifications.
-- **Manage & Update**
-  - Select any existing batch by **Batch Code** to update its Stock Quantity, Unit Price, or Expiry Date.
-  - Permanently delete obsolete batches with a mandatory confirmation checkbox.
+| Module | Description |
+| --- | --- |
+| **RBAC Login Gate** | Dark-navy/teal authentication screen backed by SQLite `users` table using **salted SHA-256** password hashing (`salt$digest`, verified with `hmac.compare_digest`). **Admin** gets full access to all 7 pages, Quarantine, Delete, Audit Log, and Alert Settings; **Staff** is scoped to Dashboard, Inventory Table, FEFO Dispatch, and Add New Batch. |
+| **Executive Dashboard** | 4 KPI metric cards (Total Batches, Inventory Value in INR / ₹, Expiring Soon, Expired/Quarantined/Low Stock), Plotly **Stock by Category** bar chart, **Batch Status Breakdown** donut chart, **Action Required** table, and a **12-Month Expiry Value Forecast** chart. |
+| **Inventory Table** | Real-time search (Medicine Name, Batch Code, Manufacturer), filtering by Category / Status / Low Stock, computed `Days Left`, color-coded status badges (including purple **Quarantined**), and one-click **Filtered CSV Export**. |
+| **FEFO Dispatch** | First-Expired, First-Out stock allocation engine. Automatically excludes expired and quarantined batches, previews exact batch-level deductions ordered by earliest `expiry_date`, executes atomic parameterized SQL updates, and logs every deduction as `DISPATCH`. |
+| **Recall / Quarantine** | Admin toggle on **Manage & Update** to place batches on recall/quarantine hold or release them. Quarantined batches are excluded from FEFO Dispatch, tagged purple in alerts/tables, and logged as `QUARANTINE` / `RELEASE_QUARANTINE`. |
+| **Restock Orders** | Groups all non-quarantined batches below the live Low Stock Threshold slider by Supplier, computes suggested reorder quantity (`2 × threshold − current_qty`) and estimated PO cost (INR), with one-click **Restock CSV Export**. |
+| **Bulk CSV Upload** | Dual-tab **Add New Batch** page (*Single Entry* + *Bulk CSV Upload*) with a downloadable sample template, strict row-by-row validation, duplicate skipping, error reporting, and atomic `BULK_UPLOAD` logging. |
+| **One-Click PDF Reports** | Uses `fpdf2` to generate a formatted landscape A4 **Compliance & Expiry Risk PDF** containing the report date, active thresholds, KPI summary, and Action Required table, logged as `PDF_EXPORT`. |
+| **Printable QR Labels** | Uses `qrcode[pil]` to generate branded printable PNG batch labels encoding `batch_code`, `medicine_name`, `expiry_date`, and `quantity`, available right after adding a batch and on **Manage & Update**. |
+| **Audit / Activity Log** | Persistent `audit_logs` table recording every `ADD`, `UPDATE` (with field diffs), `DELETE`, `BULK_UPLOAD`, `DISPATCH`, `QUARANTINE`, `RELEASE_QUARANTINE`, and `PDF_EXPORT` with the logged-in `username`. Filterable, searchable, and CSV-exportable. |
+| **Dynamic Alert Settings** | Admin-only sidebar sliders for **Low Stock Threshold** (10–200 units) and **Warning Expiry Window** (45–180 days), wired dynamically into KPIs, charts, sidebar alerts, Inventory Table, and Action Required views. |
+
+---
+
+## 🔑 Demo Evaluation Credentials
+
+| Role | Username | Password | Permissions |
+| --- | --- | --- | --- |
+| **Admin** | `admin` | `admin123` | Full access (all 7 pages, Quarantine, Delete, Alert Settings, Audit Log) |
+| **Staff** | `staff` | `staff123` | Dashboard, Inventory Table, FEFO Dispatch, Add New Batch |
 
 ---
 
@@ -30,55 +35,27 @@ A production-ready, single-folder web application built with **Python**, **Strea
 
 ```text
 .
-├── app.py              # Main Streamlit application & SQLite data layer
-├── requirements.txt    # Python dependencies (streamlit, pandas, plotly)
-├── README.md           # Project documentation & deployment guide
-└── inventory.db        # Auto-created & seeded SQLite database on first run
+├── app.py                              # Main Streamlit application & SQLite data layer
+├── requirements.txt                    # Python dependencies
+├── README.md                           # Architecture & deployment guide
+└── inventory.db                        # Auto-created & seeded SQLite database on first run
 ```
 
 ---
 
 ## 🗄️ Database Schema (`inventory.db`)
 
-On first launch, PharmaTrack automatically creates the `batches` table and seeds **25 realistic pharmaceutical batch records** across 6 categories (*Antibiotics*, *Analgesics*, *Cardiovascular*, *Vitamins*, *Antacids*, *Injectables*):
+Auto-created and safely migrated on startup with parameterized SQL queries throughout:
 
-- **4** batches already **Expired** (`< 0` days)
-- **6** batches **Critical** (`0–30` days remaining)
-- **5** batches **Warning** (`31–90` days remaining)
-- **10** batches **Safe** (`> 90` days remaining)
-- Includes multiple **Low Stock** items (`quantity < 50`) to demonstrate alert handling.
-
-| Column | Type | Notes |
-| --- | --- | --- |
-| `id` | `INTEGER` | Primary key (autoincrement) |
-| `batch_code` | `TEXT` | Unique batch identifier |
-| `medicine_name` | `TEXT` | Drug name & strength |
-| `category` | `TEXT` | Therapeutic category |
-| `manufacturer` | `TEXT` | Pharmaceutical manufacturer |
-| `quantity` | `INTEGER` | Current stock units |
-| `unit_price` | `REAL` | Price per unit in INR (₹) |
-| `manufacture_date` | `TEXT` | ISO date (`YYYY-MM-DD`) |
-| `expiry_date` | `TEXT` | ISO date (`YYYY-MM-DD`) |
-| `supplier` | `TEXT` | Distributor / supplier name |
-| `last_updated` | `TEXT` | Last modified timestamp |
-
-All database operations use **parameterized SQL queries** to protect against SQL injection.
-
----
-
-## 🛠️ Tech Stack
-
-- **Frontend & App Framework**: Streamlit
-- **Database**: SQLite 3 (built into Python's standard library)
-- **Data Processing**: Pandas
-- **Visualizations**: Plotly
+- **`batches`**: `id`, `batch_code` (UNIQUE), `medicine_name`, `category`, `manufacturer`, `quantity`, `unit_price`, `manufacture_date`, `expiry_date`, `supplier`, `last_updated`, `quarantined` (INTEGER DEFAULT 0). Seeded with **25 realistic records** when empty (4 Expired, 6 Critical, 5 Warning, 10 Safe, plus low-stock items).
+- **`users`**: `id`, `username` (UNIQUE), `password_hash` (salted SHA-256), `role`.
+- **`audit_logs`**: `id`, `timestamp`, `username`, `action`, `batch_code`, `details`.
 
 ---
 
 ## 🚀 Run Locally
 
-1. **Clone or download** this folder.
-2. **Create and activate a virtual environment** (recommended):
+1. **Create and activate a virtual environment** (recommended):
    ```bash
    python -m venv .venv
    # Windows (PowerShell)
@@ -86,35 +63,22 @@ All database operations use **parameterized SQL queries** to protect against SQL
    # macOS / Linux
    source .venv/bin/activate
    ```
-3. **Install dependencies**:
+2. **Install dependencies**:
    ```bash
    pip install -r requirements.txt
    ```
-4. **Launch the app**:
+3. **Launch the application**:
    ```bash
    streamlit run app.py
    ```
-5. Open the local URL shown in your terminal (usually `http://localhost:8501`).
 
-> **Note:** `inventory.db` is created and seeded automatically on the first run. To reset the demo data, stop the app, delete `inventory.db`, and restart `streamlit run app.py`.
+To reset demo data, stop the app, delete `inventory.db`, and restart `streamlit run app.py`.
 
 ---
 
 ## ☁️ Deploy to Streamlit Community Cloud
 
-1. Push `app.py`, `requirements.txt`, and `README.md` to a public or private **GitHub repository**.
-2. Go to [share.streamlit.io](https://share.streamlit.io/) and sign in with GitHub.
-3. Click **New app**, then select:
-   - **Repository**: `<your-username>/<your-repo>`
-   - **Branch**: `main`
-   - **Main file path**: `app.py`
-4. Click **Deploy!** — no secrets, environment variables, or extra configuration are required.
-
----
-
-## 🔒 Security & Data Notes
-
-- Uses **parameterized SQL queries** (`?` placeholders) throughout.
-- No hardcoded secrets, API keys, or paid external services.
-- Note that Streamlit Community Cloud has an ephemeral filesystem: changes saved to `inventory.db` persist for the lifetime of the running container and re-seed cleanly on cold restarts.
-
+1. Push this repository to GitHub (`app.py`, `requirements.txt`, `README.md`).
+2. Sign in to [share.streamlit.io](https://share.streamlit.io/) and click **New app**.
+3. Set **Main file path** to `app.py` and click **Deploy!**
+4. No external APIs or paid services are required. Note that Streamlit Community Cloud uses an ephemeral filesystem, so `inventory.db` re-seeds cleanly on cold restarts.
