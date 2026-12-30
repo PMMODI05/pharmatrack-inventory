@@ -2125,7 +2125,45 @@ ORDER BY stock_value DESC
             "sql_display": _format_sql_for_display(sql, tuple(params)),
         }
 
-    # Intent (f): General fallback search using LIKE ?
+    # Intent (f): General listing questions ("which medicines are here", "list all medicines", "show all batches", "what is in stock")
+    is_list_all = bool(
+        re.search(
+            r"\b(list all|show all|all medicines|all batches|what(?:'s| is) in stock|which medicines|what medicines|available medicines|medicines (?:are )?here|entire inventory|full inventory)\b",
+            q_lower,
+        )
+    )
+    if is_list_all:
+        clauses = ["1 = 1"]
+        params = []
+        if matched_cat:
+            clauses.append("category = ?")
+            params.append(matched_cat)
+        if matched_mfr:
+            clauses.append("manufacturer = ?")
+            params.append(matched_mfr)
+        if matched_sup:
+            clauses.append("supplier = ?")
+            params.append(matched_sup)
+        sql = f"""
+SELECT {base_cols}
+FROM batches
+WHERE {' AND '.join(clauses)}
+ORDER BY expiry_date ASC, batch_code ASC
+"""
+        df = _run_readonly_select(sql, tuple(params))
+        total_val = float(df["stock_value"].sum()) if not df.empty else 0.0
+        total_units = int(df["quantity"].sum()) if not df.empty else 0
+        summary = (
+            f"Showing all **{len(df)}** batch(es) currently in inventory "
+            f"(**{total_units:,}** total units, combined value: **{format_inr(total_val)}**)."
+        )
+        return {
+            "summary": summary,
+            "df": _enrich_copilot_df(df, warning_days),
+            "sql_display": _format_sql_for_display(sql, tuple(params)),
+        }
+
+    # Intent (g): General fallback search using LIKE ?
     tokens = [
         t for t in re.findall(r"[a-z0-9]+", q_lower)
         if t not in COPILOT_STOPWORDS and len(t) >= 2
@@ -3815,14 +3853,17 @@ def _build_live_inventory_context(
         for sup, grp in df.groupby("supplier")
     ]
 
-    def _fmt_rows(sub: pd.DataFrame, limit: int = 12) -> str:
+    def _fmt_rows(sub: pd.DataFrame, limit: Optional[int] = None) -> str:
         if sub.empty:
             return "  None"
+        view = sub if limit is None else sub.head(limit)
         return "\n".join(
-            f"  - {r['batch_code']} | {r['medicine_name']} ({r['category']}) | "
-            f"Qty: {int(r['quantity'])} | Value: {format_inr(float(r['total_value']))} | "
-            f"Expiry: {r['expiry_date']} ({int(r['days_left']):+d}d) | Supplier: {r['supplier']}"
-            for _, r in sub.head(limit).iterrows()
+            f"  - {r['batch_code']} | {r['medicine_name']} | {r['category']} | "
+            f"Mfr: {r['manufacturer']} | Qty: {int(r['quantity'])} | "
+            f"Unit: {format_inr(float(r['unit_price']))} | Value: {format_inr(float(r['total_value']))} | "
+            f"Expiry: {r['expiry_date']} ({int(r['days_left']):+d}d) | Status: {r['status']} | "
+            f"Supplier: {r['supplier']}"
+            for _, r in view.iterrows()
         )
 
     return (
@@ -3832,10 +3873,7 @@ def _build_live_inventory_context(
         f"Counts: {len(expired)} Expired | {len(critical)} Critical (<=30d) | {len(quarantined)} Quarantined | {len(low_stock)} Low Stock\n\n"
         f"Category Totals:\n" + "\n".join(cat_lines) + "\n\n"
         f"Supplier Totals:\n" + "\n".join(sup_lines) + "\n\n"
-        f"Expired Batches:\n{_fmt_rows(expired)}\n\n"
-        f"Critical Batches (<=30d):\n{_fmt_rows(critical)}\n\n"
-        f"Quarantined Batches:\n{_fmt_rows(quarantined)}\n\n"
-        f"Low Stock Active Batches (<{low_stock_threshold} units):\n{_fmt_rows(low_stock)}"
+        f"Full Live Batch Inventory ({total_batches} batches):\n{_fmt_rows(df.sort_values(['expiry_date', 'batch_code']))}"
     )
 
 
@@ -3847,9 +3885,10 @@ def _ask_copilot_hybrid(
     api_key: Optional[str],
 ) -> dict:
     """
-    Answer using Gemini (gemini-2.5-flash) when GEMINI_API_KEY is available;
+    Answer using Gemini (gemini-3.5-flash-lite) when GEMINI_API_KEY is available;
     gracefully fall back to deterministic read-only parameterized SQL otherwise.
     """
+    fallback_reason: Optional[str] = None
     if api_key:
         try:
             from google import genai
@@ -3858,24 +3897,36 @@ def _ask_copilot_hybrid(
             client = genai.Client(api_key=api_key)
             context = _build_live_inventory_context(df, low_stock_threshold, warning_days)
             sys_prompt = (
-                "You are PharmaTrack Copilot, a sharp pharmaceutical inventory analyst. "
-                "Answer concisely using exact INR ₹ figures, batch codes, and actionable "
-                "FEFO/restock advice based ONLY on the provided live inventory snapshot. "
-                "Never invent batch codes or numbers not present in the snapshot."
+                "You are PharmaTrack Copilot, a friendly, sharp AI assistant embedded inside "
+                "the PharmaTrack pharmaceutical inventory management system. Answer ANY question "
+                "the user asks naturally—including casual greetings like 'hi', general "
+                "pharmaceutical/supply-chain concepts, or questions about the live inventory. "
+                "When the user asks about current stock, batches, expiry dates, suppliers, values, "
+                "or alerts, use the provided LIVE INVENTORY SNAPSHOT with exact INR ₹ figures and "
+                "batch codes."
             )
             response = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model="gemini-3.5-flash-lite",
                 contents=f"LIVE INVENTORY SNAPSHOT:\n{context}\n\nUSER QUESTION:\n{question}",
                 config=types.GenerateContentConfig(
                     system_instruction=sys_prompt,
-                    temperature=0.2,
+                    temperature=0.4,
                 ),
             )
             text = (response.text or "").strip()
             if text:
-                return {"summary": text, "df": None, "sql_display": None, "mode": "Gemini"}
-        except Exception:
-            pass
+                return {
+                    "summary": text,
+                    "df": None,
+                    "sql_display": None,
+                    "mode": "Gemini",
+                    "fallback_reason": None,
+                }
+            fallback_reason = "Empty response returned by gemini-3.5-flash-lite"
+        except Exception as exc:
+            err_type = type(exc).__name__
+            err_msg = str(exc).strip().splitlines()[0][:180] if str(exc).strip() else "Unknown error"
+            fallback_reason = f"{err_type}: {err_msg}"
 
     # Safe deterministic offline SQL fallback
     res = parse_inventory_query(
@@ -3884,6 +3935,7 @@ def _ask_copilot_hybrid(
         warning_days=warning_days,
     )
     res["mode"] = "SQL"
+    res["fallback_reason"] = fallback_reason
     return res
 
 
@@ -3974,6 +4026,8 @@ def open_copilot_dialog(
                     if msg.get("sql_display"):
                         with st.expander("View Generated Read-Only SQL", expanded=False):
                             st.code(msg["sql_display"], language="sql")
+                    if msg.get("fallback_reason"):
+                        st.caption(f"Gemini error: {msg['fallback_reason']}")
 
     # Clean, reliably typable form input inside the dialog
     with st.form(key="copilot_form", clear_on_submit=True):
@@ -4030,6 +4084,7 @@ def open_copilot_dialog(
                 "summary": result["summary"],
                 "df": result.get("df"),
                 "sql_display": result.get("sql_display"),
+                "fallback_reason": result.get("fallback_reason"),
             }
         )
         st.rerun(scope="fragment")
