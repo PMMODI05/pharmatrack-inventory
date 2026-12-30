@@ -100,11 +100,23 @@ CUSTOM_CSS = """
 
     /* Hide default Streamlit footer and reduce top padding */
     #MainMenu {visibility: hidden;}
-    footer {visibility: hidden;}
+    footer {visibility: hidden; display: none;}
+    div[data-testid="stFooter"] {display: none;}
     .block-container {
-        padding-top: 1.5rem;
-        padding-bottom: 2.5rem;
+        padding-top: 0.85rem;
+        padding-bottom: 1.5rem;
         max-width: 1400px;
+    }
+
+    /* Subtle app-wide footer caption */
+    .pt-footer {
+        text-align: center;
+        color: #94A3B8;
+        font-size: 0.78rem;
+        margin-top: 2rem;
+        padding-top: 0.9rem;
+        border-top: 1px solid #E2E8F0;
+        letter-spacing: 0.01em;
     }
 
     /* Sidebar styling */
@@ -125,11 +137,12 @@ CUSTOM_CSS = """
         border-radius: 10px;
         padding: 0.5rem 0.85rem;
         margin-bottom: 0.4rem;
-        transition: all 0.2s ease;
+        transition: background-color 0.2s ease, border-color 0.2s ease, transform 0.15s ease;
     }
     section[data-testid="stSidebar"] div[role="radiogroup"] > label:hover {
-        background: rgba(255, 255, 255, 0.15);
-        border-color: rgba(255, 255, 255, 0.28);
+        background: rgba(255, 255, 255, 0.18);
+        border-color: rgba(255, 255, 255, 0.35);
+        transform: translateX(2px);
     }
     section[data-testid="stSidebar"] hr {
         border-color: rgba(255, 255, 255, 0.16);
@@ -244,6 +257,12 @@ CUSTOM_CSS = """
         position: relative;
         overflow: hidden;
         height: 100%;
+        transition: transform 0.18s ease, box-shadow 0.22s ease, border-color 0.22s ease;
+    }
+    .kpi-card:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 10px 24px rgba(11, 58, 99, 0.10);
+        border-color: #CBD5E1;
     }
     .kpi-card::before {
         content: "";
@@ -530,6 +549,54 @@ def init_db() -> None:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 _build_seed_records(),
+            )
+
+        audit_count = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
+        if audit_count == 0:
+            now = datetime.now()
+            seed_logs = [
+                (
+                    (now - timedelta(days=7, hours=2)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "admin",
+                    "BULK_UPLOAD",
+                    "SYSTEM",
+                    "Initial baseline import: 25 pharmaceutical batches loaded across 6 categories (₹3,40,200.00 valuation)",
+                ),
+                (
+                    (now - timedelta(days=5, hours=4)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "admin",
+                    "ADD",
+                    "PT-IN-2003",
+                    "Registered Insulin Glargine 100 IU/mL (34 units, Biocon Biologics)",
+                ),
+                (
+                    (now - timedelta(days=3, hours=1)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "staff",
+                    "DISPATCH",
+                    "PT-AN-4005",
+                    "FEFO dispatch preview verified for Aceclofenac + Paracetamol",
+                ),
+                (
+                    (now - timedelta(days=1, hours=3)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "admin",
+                    "UPDATE",
+                    "PT-AB-1001",
+                    "Flagged expired batch for QA review (Amoxicillin 500mg Capsules)",
+                ),
+                (
+                    now.strftime("%Y-%m-%d %H:%M:%S"),
+                    "admin",
+                    "PDF_EXPORT",
+                    "REPORT",
+                    "Generated Executive Compliance Summary PDF snapshot",
+                ),
+            ]
+            conn.executemany(
+                """
+                INSERT INTO audit_logs (timestamp, username, action, batch_code, details)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                seed_logs,
             )
         conn.commit()
 
@@ -3090,18 +3157,21 @@ elif page == "Audit Log":
         )
         st.stop()
 
-    a1, a2, a3, a4 = st.columns(4, gap="medium")
+    admin_actions_count = int((df_logs["username"].astype(str).str.lower() == "admin").sum())
+    latest_row = df_logs.iloc[0]
+
+    a1, a2, a3 = st.columns(3, gap="medium")
     with a1:
         st.markdown(
-            kpi_card("Total Events", f"{len(df_logs)}", "All logged actions", "#0F4C81"),
+            kpi_card("Total Events", f"{len(df_logs)}", "All logged system activities", "#0F4C81"),
             unsafe_allow_html=True,
         )
     with a2:
         st.markdown(
             kpi_card(
-                "Add / Bulk / Dispatch",
-                f"{int(df_logs['action'].isin(['ADD', 'BULK_UPLOAD', 'DISPATCH']).sum())}",
-                f"{int((df_logs['action'] == 'DISPATCH').sum())} Dispatches · {int((df_logs['action'] == 'BULK_UPLOAD').sum())} Bulk",
+                "Admin Actions",
+                f"{admin_actions_count}",
+                f"{len(df_logs) - admin_actions_count} non-admin / staff event(s)",
                 "#0D9488",
             ),
             unsafe_allow_html=True,
@@ -3109,20 +3179,10 @@ elif page == "Audit Log":
     with a3:
         st.markdown(
             kpi_card(
-                "Updates & Quarantine",
-                f"{int(df_logs['action'].isin(['UPDATE', 'QUARANTINE', 'RELEASE_QUARANTINE']).sum())}",
-                f"{int((df_logs['action'] == 'QUARANTINE').sum())} Holds · {int((df_logs['action'] == 'UPDATE').sum())} Edits",
-                "#7C3AED",
-            ),
-            unsafe_allow_html=True,
-        )
-    with a4:
-        st.markdown(
-            kpi_card(
-                "Deletions / Reports",
-                f"{int(df_logs['action'].isin(['DELETE', 'PDF_EXPORT']).sum())}",
-                f"{int((df_logs['action'] == 'DELETE').sum())} Deleted · {int((df_logs['action'] == 'PDF_EXPORT').sum())} PDFs",
-                "#DC2626",
+                "Last Recorded Action",
+                str(latest_row["action"]),
+                f"{latest_row['batch_code']} · {latest_row['username']} · {latest_row['timestamp']}",
+                "#0284C7",
             ),
             unsafe_allow_html=True,
         )
@@ -3189,3 +3249,11 @@ elif page == "Audit Log":
             hide_index=True,
             height=480,
         )
+
+# ---------------------------------------------------------------------------
+# Subtle Global Footer Caption
+# ---------------------------------------------------------------------------
+st.markdown(
+    '<div class="pt-footer">PharmaTrack &bull; Batch &amp; Expiry Inventory Management System</div>',
+    unsafe_allow_html=True,
+)
