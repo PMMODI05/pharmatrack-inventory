@@ -7,6 +7,7 @@ restock PO suggestions, bulk CSV imports, audit logging, and PDF compliance repo
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import io
@@ -87,9 +88,23 @@ CATEGORY_PALETTE = [
 # ---------------------------------------------------------------------------
 # Page Setup & Custom Corporate Healthcare Theme CSS
 # ---------------------------------------------------------------------------
+LOGO_PATH = BASE_DIR / "logo.png"
+
+
+def _load_logo_b64() -> Optional[str]:
+    """Return base64-encoded logo.png contents if present, otherwise None."""
+    if os.path.exists(LOGO_PATH):
+        try:
+            with open(LOGO_PATH, "rb") as f:
+                return base64.b64encode(f.read()).decode("utf-8")
+        except OSError:
+            return None
+    return None
+
+
 st.set_page_config(
-    page_title="PharmaTrack — Batch & Expiry Inventory",
-    page_icon="💊",
+    page_title="PharmaTrack — Batch & Expiry Inventory Suite",
+    page_icon=str(LOGO_PATH) if os.path.exists(LOGO_PATH) else "💊",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -106,6 +121,7 @@ CUSTOM_CSS = """
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden; display: none;}
     div[data-testid="stFooter"] {display: none;}
+    a.anchor-link { display: none !important; }
     .block-container {
         padding-top: 0.85rem;
         padding-bottom: 1.5rem;
@@ -179,10 +195,22 @@ CUSTOM_CSS = """
         border-right: 1px solid rgba(255, 255, 255, 0.08);
     }
     section[data-testid="stSidebar"] .stMarkdown p,
-    section[data-testid="stSidebar"] .stMarkdown span,
+    section[data-testid="stSidebar"] .stMarkdown span:not(.pt-keep-color),
     section[data-testid="stSidebar"] label,
     section[data-testid="stSidebar"] .stRadio label div p {
         color: #E6F0FA !important;
+    }
+    section[data-testid="stSidebar"] .pt-sidebar-brand .pt-pharma {
+        color: #FFFFFF !important;
+        -webkit-text-fill-color: #FFFFFF !important;
+    }
+    section[data-testid="stSidebar"] .pt-sidebar-brand .pt-track {
+        color: #2DD4BF !important;
+        -webkit-text-fill-color: #2DD4BF !important;
+    }
+    section[data-testid="stSidebar"] .pt-sidebar-sub {
+        color: #5EEAD4 !important;
+        -webkit-text-fill-color: #5EEAD4 !important;
     }
     section[data-testid="stSidebar"] div[role="radiogroup"] > label {
         background: rgba(255, 255, 255, 0.06);
@@ -856,68 +884,288 @@ def generate_qr_label_png(
 
 
 def render_login_screen() -> None:
-    """Render a clean dark-navy/teal RBAC login gate before granting app access."""
+    """Render a calm, clinical-minimal SaaS split-screen RBAC login gate."""
     st.markdown(
         """
         <style>
-            section[data-testid="stSidebar"] { display: none; }
+            @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+
+            /* Hide sidebar & default Streamlit chrome on login view */
+            section[data-testid="stSidebar"] { display: none !important; }
+            header[data-testid="stHeader"] {
+                background: transparent !important;
+                height: 0 !important;
+                min-height: 0 !important;
+            }
+            div[data-testid="stToolbar"] { display: none !important; }
+            #MainMenu, footer, div[data-testid="stFooter"] { display: none !important; }
+            a.anchor-link { display: none !important; }
+
+            /* Light-clinical airy background with subtle mint/slate radial wash */
             .stApp {
-                background: linear-gradient(135deg, #072A47 0%, #0B3A63 45%, #0B5F66 100%) !important;
+                background:
+                    radial-gradient(760px circle at 8% 10%, rgba(13, 148, 136, 0.06) 0%, rgba(13, 148, 136, 0) 60%),
+                    #F4F7FA !important;
+                min-height: 100vh !important;
             }
-            .login-hero {
+            /* Scope webfont ONLY to text elements so Material Symbols icons never break */
+            .stApp h1, .stApp h2, .stApp h3, .stApp p, .stApp label, .stApp input, .stApp button,
+            .pt-showcase, .pt-demo-strip, .pt-login-footer {
+                font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            }
+            .block-container {
+                max-width: 1100px !important;
+                padding-top: 2rem !important;
+                padding-bottom: 1rem !important;
+            }
+
+            /* Left showcase column */
+            .pt-showcase {
+                padding: 0.4rem 0.75rem 0.4rem 0;
+                color: #0F172A !important;
+            }
+            .pt-login-kicker {
+                font-size: 0.73rem !important;
+                font-weight: 700 !important;
+                letter-spacing: 0.12em !important;
+                text-transform: uppercase !important;
+                color: #64748B !important;
+                margin-top: 0 !important;
+                margin-bottom: 10px !important;
+            }
+            .pt-showcase h1.pt-login-headline {
+                font-size: 2.35rem !important;
+                font-weight: 800 !important;
+                line-height: 1.13 !important;
+                letter-spacing: -0.03em !important;
+                color: #0F172A !important;
+                margin: 0 0 0.7rem 0 !important;
+                padding: 0 !important;
+            }
+            .pt-showcase h1.pt-login-headline .pt-teal-accent {
+                color: #0F766E !important;
+            }
+            .pt-showcase p.pt-login-sub {
+                font-size: 0.95rem !important;
+                line-height: 1.55 !important;
+                color: #475569 !important;
+                margin: 0 0 1.25rem 0 !important;
+                max-width: 470px !important;
+            }
+
+            /* Minimal clinical feature rows */
+            .pt-feature-row {
+                display: flex;
+                align-items: flex-start;
+                gap: 0.85rem;
+                margin-bottom: 0.82rem;
+                max-width: 470px;
+            }
+            .pt-feature-icon {
+                width: 38px;
+                height: 38px;
+                border-radius: 10px;
+                background: #E6F4F1;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                flex-shrink: 0;
+                margin-top: 2px;
+            }
+            .pt-feature-title {
+                font-size: 0.92rem !important;
+                font-weight: 700 !important;
+                color: #0F172A !important;
+                margin: 0 0 0.16rem 0 !important;
+            }
+            .pt-feature-desc {
+                font-size: 0.83rem !important;
+                color: #64748B !important;
+                margin: 0 !important;
+                line-height: 1.45 !important;
+            }
+
+            /* Right column clean clinical white sign-in card */
+            div[data-testid="stForm"] {
+                background: #FFFFFF !important;
+                border: 1px solid #E2E8F0 !important;
+                border-radius: 16px !important;
+                padding: 1.65rem 1.85rem 1.35rem 1.85rem !important;
+                box-shadow: 0 12px 32px -8px rgba(15, 23, 42, 0.08) !important;
+                width: 100% !important;
+                box-sizing: border-box !important;
+            }
+            div[data-testid="stForm"] label p {
+                color: #334155 !important;
+                font-weight: 600 !important;
+                font-size: 0.83rem !important;
+            }
+            div[data-testid="stForm"] input {
+                border-radius: 9px !important;
+                border: 1px solid #CBD5E1 !important;
+                background-color: #FFFFFF !important;
+                color: #0F172A !important;
+                padding: 0.56rem 0.78rem !important;
+                font-size: 0.92rem !important;
+                transition: border-color 0.15s ease, box-shadow 0.15s ease !important;
+            }
+            div[data-testid="stForm"] input:focus {
+                border-color: #0F766E !important;
+                box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14) !important;
+                outline: none !important;
+            }
+            /* Solid refined deep slate primary submit button */
+            div[data-testid="stForm"] button[kind="primaryFormSubmit"],
+            div[data-testid="stForm"] div[data-testid="stFormSubmitButton"] button {
+                background: #0F172A !important;
+                color: #FFFFFF !important;
+                border: none !important;
+                border-radius: 9px !important;
+                padding: 0.68rem 1rem !important;
+                font-weight: 600 !important;
+                font-size: 0.92rem !important;
+                letter-spacing: 0.01em !important;
+                box-shadow: none !important;
+                transition: background-color 0.15s ease !important;
+                margin-top: 0.45rem !important;
+            }
+            div[data-testid="stForm"] button[kind="primaryFormSubmit"]:hover,
+            div[data-testid="stForm"] div[data-testid="stFormSubmitButton"] button:hover {
+                background: #0F766E !important;
+            }
+            div[data-testid="stForm"] div[data-testid="stFormSubmitButton"] button p,
+            div[data-testid="stForm"] div[data-testid="stFormSubmitButton"] button span {
+                color: #FFFFFF !important;
+            }
+
+            /* Subtle light-slate Demo Credentials box */
+            .pt-demo-strip {
+                width: 100% !important;
+                box-sizing: border-box !important;
+                background: #EEF2F6 !important;
+                border: 1px solid #E2E8F0 !important;
+                border-radius: 12px !important;
+                padding: 0.85rem 1.05rem !important;
+                margin-top: 0.85rem !important;
+                color: #475569 !important;
+                font-size: 0.81rem !important;
+            }
+            .pt-demo-strip-title {
+                font-size: 0.69rem !important;
+                font-weight: 700 !important;
+                text-transform: uppercase !important;
+                letter-spacing: 0.08em !important;
+                color: #64748B !important;
+                margin-bottom: 0.45rem !important;
+            }
+            .pt-demo-row {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 0.5rem;
+                margin-bottom: 0.3rem;
+                color: #334155 !important;
+            }
+            .pt-demo-row:last-child { margin-bottom: 0; }
+            .pt-cred-pill {
+                font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+                background: #0F172A !important;
+                color: #FFFFFF !important;
+                padding: 0.16rem 0.5rem !important;
+                border-radius: 6px !important;
+                font-size: 0.76rem !important;
+                font-weight: 600 !important;
+            }
+            .pt-login-footer {
                 text-align: center;
-                padding: 1.5rem 0 1rem 0;
-                color: #FFFFFF;
-            }
-            .login-hero h1 {
-                margin: 0;
-                font-size: 2.1rem;
-                font-weight: 800;
-                letter-spacing: -0.02em;
-                color: #FFFFFF;
-            }
-            .login-hero p {
-                margin: 0.35rem 0 0 0;
-                font-size: 0.96rem;
-                color: rgba(230, 240, 250, 0.85);
-            }
-            .demo-box {
-                background: rgba(255, 255, 255, 0.10);
-                border: 1px solid rgba(255, 255, 255, 0.22);
-                border-radius: 12px;
-                padding: 0.85rem 1.05rem;
-                margin-top: 1rem;
-                color: #E6F0FA;
-                font-size: 0.83rem;
-            }
-            .demo-box strong { color: #FFFFFF; }
-            .demo-box code {
-                background: rgba(255, 255, 255, 0.16);
-                color: #FFFFFF;
-                padding: 0.1rem 0.35rem;
-                border-radius: 5px;
+                color: #94A3B8 !important;
+                font-size: 0.78rem !important;
+                margin-top: 2.6rem !important;
+                letter-spacing: 0.01em !important;
             }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
-    _, center, _ = st.columns([1.05, 1.35, 1.05])
-    with center:
+    left_col, right_col = st.columns([1.15, 1], gap="large", vertical_alignment="center")
+
+    logo_html = (
+        '<div style="font-size:24px; font-weight:800; color:#0F172A; '
+        'letter-spacing:-0.02em; margin-bottom:14px;">'
+        'Pharma<span style="color:#0F766E;">Track</span></div>'
+    )
+
+    with left_col:
         st.markdown(
-            """
-            <div class="login-hero">
-                <h1>💊 PharmaTrack</h1>
-                <p>Batch &amp; Expiry Inventory Management System</p>
+            f"""
+            <div class="pt-showcase">
+                {logo_html}
+                <div class="pt-login-kicker">PHARMATRACK INVENTORY SUITE</div>
+                <h1 class="pt-login-headline">
+                    Smarter Pharmaceutical<br/>
+                    <span class="pt-teal-accent">Batch &amp; Expiry Control.</span>
+                </h1>
+                <p class="pt-login-sub">
+                    Prevent expiry losses, automate FEFO dispatch, recover near-expiry value,
+                    and query live stock with confidence.
+                </p>
+                <div class="pt-feature-row">
+                    <div class="pt-feature-icon">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0D9488" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                            <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+                            <polyline points="2 17 12 22 22 17"></polyline>
+                            <polyline points="2 12 12 17 22 12"></polyline>
+                        </svg>
+                    </div>
+                    <div>
+                        <div class="pt-feature-title">FEFO Dispatch Engine</div>
+                        <div class="pt-feature-desc">Automatically prioritizes earliest-expiring stock and blocks quarantined batches.</div>
+                    </div>
+                </div>
+                <div class="pt-feature-row">
+                    <div class="pt-feature-icon">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0D9488" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                            <polyline points="23 4 23 10 17 10"></polyline>
+                            <polyline points="1 20 1 14 7 14"></polyline>
+                            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+                        </svg>
+                    </div>
+                    <div>
+                        <div class="pt-feature-title">Near-Expiry Recovery</div>
+                        <div class="pt-feature-desc">Tiered clearance pricing and inter-branch transfer matching.</div>
+                    </div>
+                </div>
+                <div class="pt-feature-row">
+                    <div class="pt-feature-icon">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#0D9488" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                            <polyline points="4 17 10 11 4 5"></polyline>
+                            <line x1="12" y1="19" x2="20" y2="19"></line>
+                        </svg>
+                    </div>
+                    <div>
+                        <div class="pt-feature-title">Intelligent Inventory Copilot</div>
+                        <div class="pt-feature-desc">Natural-language queries backed by live, read-only SQL.</div>
+                    </div>
+                </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
+    with right_col:
         with st.form("login_form"):
             st.markdown(
-                "<div style='font-size:1.1rem; font-weight:700; color:#0F172A; margin-bottom:0.2rem;'>Sign In</div>"
-                "<div style='font-size:0.82rem; color:#64748B; margin-bottom:0.65rem;'>Authorized pharmaceutical personnel only.</div>",
+                """
+                <div style="margin-bottom: 1.05rem;">
+                    <div style="font-size: 1.45rem; font-weight: 800; color: #0F172A; letter-spacing: -0.025em; margin-bottom: 0.22rem;">
+                        Welcome back
+                    </div>
+                    <div style="font-size: 0.86rem; color: #64748B;">
+                        Sign in with your authorized PharmaTrack credentials.
+                    </div>
+                </div>
+                """,
                 unsafe_allow_html=True,
             )
             username_input = st.text_input("Username", placeholder="Enter username")
@@ -925,9 +1173,14 @@ def render_login_screen() -> None:
                 "Password", type="password", placeholder="Enter password"
             )
             login_submitted = st.form_submit_button(
-                "🔐 Sign In to PharmaTrack",
+                "Sign In",
                 type="primary",
                 width="stretch",
+            )
+            st.markdown(
+                '<div style="text-align:center; font-size:0.78rem; color:#94A3B8; margin-top:0.6rem;">'
+                "Need access? Contact your system administrator.</div>",
+                unsafe_allow_html=True,
             )
 
         if login_submitted:
@@ -942,18 +1195,27 @@ def render_login_screen() -> None:
 
         st.markdown(
             """
-            <div class="demo-box">
-                <div style="font-weight:700; margin-bottom:0.35rem; color:#FFFFFF;">Demo Evaluation Credentials</div>
-                <div style="margin-bottom:0.22rem;">
-                    <strong>Admin</strong> (Full Access): &nbsp;<code>admin</code> / <code>admin123</code>
+            <div class="pt-demo-strip">
+                <div class="pt-demo-strip-title">Demo Evaluation Credentials</div>
+                <div class="pt-demo-row">
+                    <span><strong>Admin</strong> &nbsp;<span style="color:#64748B;">(Full Access)</span></span>
+                    <span class="pt-cred-pill">admin / admin123</span>
                 </div>
-                <div>
-                    <strong>Staff</strong> (Dashboard, Inventory, FEFO, Add Batch): &nbsp;<code>staff</code> / <code>staff123</code>
+                <div class="pt-demo-row">
+                    <span><strong>Staff</strong> &nbsp;<span style="color:#64748B;">(Core Ops)</span></span>
+                    <span class="pt-cred-pill">staff / staff123</span>
                 </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
+
+    st.markdown(
+        '<div class="pt-login-footer" style="margin-top:18px !important; padding-bottom:8px !important;">'
+        '<span style="color:#10B981;">●</span> System Operational &nbsp;&bull;&nbsp; '
+        'PharmaTrack Batch &amp; Expiry Suite &nbsp;&bull;&nbsp; RBAC Secured</div>',
+        unsafe_allow_html=True,
+    )
 
 
 def batch_code_exists(batch_code: str) -> bool:
@@ -2343,9 +2605,13 @@ df_raw = load_batches()
 with st.sidebar:
     st.markdown(
         """
-        <div class="sidebar-brand">
-            <div class="sidebar-brand-title">💊 PharmaTrack</div>
-            <div class="sidebar-brand-sub">Batch &amp; Expiry Inventory System</div>
+        <div class="pt-sidebar-brand" style="padding: 8px 4px 14px 4px; border-bottom: 1px solid rgba(255,255,255,0.12); margin-bottom: 14px;">
+          <div style="font-size: 24px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.2;">
+            <b class="pt-pharma">Pharma</b><b class="pt-track">Track</b>
+          </div>
+          <div class="pt-sidebar-sub" style="font-size: 10px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; margin-top: 3px;">
+            Batch &amp; Expiry Suite
+          </div>
         </div>
         """,
         unsafe_allow_html=True,
