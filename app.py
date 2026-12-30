@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import io
+import os
+import re
 import secrets
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -117,6 +119,64 @@ CUSTOM_CSS = """
         padding-top: 0.9rem;
         border-top: 1px solid #E2E8F0;
         letter-spacing: 0.01em;
+    }
+
+    /* Floating Bottom-Right PharmaTrack Copilot Popover */
+    div[data-testid="stPopover"] {
+        position: fixed !important;
+        bottom: 22px !important;
+        right: 26px !important;
+        z-index: 9999 !important;
+        width: auto !important;
+    }
+    div[data-testid="stPopover"] > button {
+        background: linear-gradient(135deg, #0B3A63 0%, #0D9488 100%) !important;
+        color: #FFFFFF !important;
+        border: 1px solid rgba(255, 255, 255, 0.25) !important;
+        border-radius: 999px !important;
+        padding: 0.6rem 1.2rem !important;
+        font-weight: 700 !important;
+        font-size: 0.88rem !important;
+        box-shadow: 0 8px 24px rgba(11, 58, 99, 0.28) !important;
+        transition: transform 0.18s ease, box-shadow 0.2s ease !important;
+    }
+    div[data-testid="stPopover"] > button:hover {
+        transform: translateY(-2px) !important;
+        box-shadow: 0 12px 28px rgba(11, 58, 99, 0.36) !important;
+    }
+    div[data-testid="stPopover"] > button p,
+    div[data-testid="stPopover"] > button span,
+    div[data-testid="stPopover"] > button svg {
+        color: #FFFFFF !important;
+        fill: #FFFFFF !important;
+    }
+    div[data-testid="stPopoverBody"] {
+        width: 390px !important;
+        max-width: 92vw !important;
+        border-radius: 14px !important;
+        border: 1px solid #CBD5E1 !important;
+        box-shadow: 0 16px 40px rgba(15, 23, 42, 0.18) !important;
+        padding: 0.85rem 0.9rem !important;
+    }
+    .copilot-badge-online {
+        display: inline-block;
+        background: #CCFBF1;
+        color: #115E59;
+        border: 1px solid #5EEAD4;
+        border-radius: 999px;
+        padding: 0.1rem 0.5rem;
+        font-size: 0.7rem;
+        font-weight: 700;
+    }
+    .copilot-badge-offline {
+        display: inline-block;
+        background: #E2E8F0;
+        color: #334155;
+        border: 1px solid #CBD5E1;
+        border-radius: 999px;
+        padding: 0.1rem 0.5rem;
+        font-size: 0.7rem;
+        font-weight: 700;
     }
 
     /* Sidebar styling */
@@ -1671,6 +1731,470 @@ def build_12_month_forecast(df_all: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
+# Ask Inventory AI Copilot (100% Offline, Deterministic Read-Only SQL)
+# ---------------------------------------------------------------------------
+QUICK_PROMPTS = [
+    "Which antibiotics expire in the next 45 days?",
+    "How much total money is sitting in Cipla stock?",
+    "Show all expired or quarantined batches",
+    "What should I reorder from PharmaCore Logistics?",
+    "Which 5 batches have the highest stock value?",
+]
+
+COPILOT_STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "be", "to", "of", "in", "on",
+    "at", "for", "from", "with", "by", "about", "as", "into", "and", "or", "all",
+    "any", "show", "me", "list", "find", "get", "give", "tell", "which", "what",
+    "who", "where", "when", "how", "much", "many", "do", "does", "i", "we",
+    "my", "our", "batch", "batches", "stock", "inventory", "items", "medicine",
+    "medicines", "tablets", "capsules", "have", "has", "sitting", "currently",
+    "please", "need", "should", "can", "could", "will", "would",
+}
+
+
+def _fetch_copilot_entities() -> tuple[list[str], list[str], list[str]]:
+    """Load distinct categories, manufacturers, and suppliers from SQLite."""
+    with get_connection() as conn:
+        cats = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT category FROM batches ORDER BY category"
+            ).fetchall()
+            if r[0]
+        ]
+        mfrs = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT manufacturer FROM batches ORDER BY manufacturer"
+            ).fetchall()
+            if r[0]
+        ]
+        sups = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT supplier FROM batches ORDER BY supplier"
+            ).fetchall()
+            if r[0]
+        ]
+    return cats, mfrs, sups
+
+
+def _match_entity(q_lower: str, entities: list[str]) -> Optional[str]:
+    """Match a dynamic DB entity by full name, cleaned name, or distinctive prefix."""
+    # Prefer longest full-name matches first
+    for ent in sorted(entities, key=len, reverse=True):
+        ent_lower = ent.lower()
+        if ent_lower in q_lower:
+            return ent
+
+    # Fallback: match distinctive first token(s) (>= 4 chars) ignoring generic suffixes
+    for ent in sorted(entities, key=len, reverse=True):
+        cleaned = re.sub(
+            r"\b(ltd\.?|limited|labs?\.?|laboratories|healthcare|pharma|logistics|distributors|wholesale|agencies|supply chain|biologics)\b",
+            "",
+            ent.lower(),
+        )
+        cleaned = re.sub(r"[^a-z0-9\s]", " ", cleaned).strip()
+        tokens = [t for t in cleaned.split() if len(t) >= 4]
+        if cleaned and len(cleaned) >= 4 and cleaned in q_lower:
+            return ent
+        if tokens and re.search(rf"\b{re.escape(tokens[0])}\b", q_lower):
+            return ent
+    return None
+
+
+def _format_sql_for_display(sql: str, params: tuple) -> str:
+    """Return a clean, readable SQL string alongside its bound parameters."""
+    cleaned = "\n".join(line.rstrip() for line in sql.strip().splitlines())
+    if params:
+        return f"{cleaned}\n\n-- Bound Parameters (parameterized read-only SELECT):\n-- {list(params)}"
+    return cleaned
+
+
+def _run_readonly_select(sql: str, params: tuple = ()) -> pd.DataFrame:
+    """Execute a pre-built read-only SELECT query with parameterized bindings."""
+    if not sql.lstrip().upper().startswith("SELECT"):
+        raise ValueError("Only read-only SELECT queries are permitted.")
+    with get_connection() as conn:
+        df = pd.read_sql_query(sql, conn, params=params)
+    return df
+
+
+def _enrich_copilot_df(df: pd.DataFrame, warning_days: int) -> pd.DataFrame:
+    """Add friendly Days Left and Status columns when expiry_date is present."""
+    if df.empty or "expiry_date" not in df.columns:
+        return df
+    out = df.copy()
+    today = pd.Timestamp(date.today())
+    exp_dates = pd.to_datetime(out["expiry_date"], errors="coerce")
+    out["days_left"] = (exp_dates - today).dt.days.fillna(0).astype(int)
+    if "quarantined" in out.columns:
+        out["status"] = out.apply(
+            lambda r: STATUS_QUARANTINED
+            if int(r["quarantined"] or 0) == 1
+            else classify_status(int(r["days_left"]), warning_days),
+            axis=1,
+        )
+    else:
+        out["status"] = out["days_left"].apply(lambda d: classify_status(int(d), warning_days))
+    return out
+
+
+def parse_inventory_query(
+    question: str,
+    low_stock_threshold: int = DEFAULT_LOW_STOCK_THRESHOLD,
+    warning_days: int = DEFAULT_WARNING_DAYS,
+) -> dict:
+    """
+    Deterministically map a plain-English inventory question to a safe,
+    read-only parameterized SQLite SELECT query.
+    Returns dict with keys: summary, df, sql_display.
+    """
+    q = question.strip()
+    q_lower = q.lower()
+    today = date.today()
+    today_iso = today.isoformat()
+
+    cats, mfrs, sups = _fetch_copilot_entities()
+    matched_cat = _match_entity(q_lower, cats)
+    matched_mfr = _match_entity(q_lower, mfrs)
+    matched_sup = _match_entity(q_lower, sups)
+
+    base_cols = (
+        "batch_code, medicine_name, category, manufacturer, quantity, "
+        "unit_price, ROUND(quantity * unit_price, 2) AS stock_value, "
+        "expiry_date, supplier, COALESCE(quarantined, 0) AS quarantined"
+    )
+
+    # Extract optional N days / Top N integers
+    days_match = re.search(r"(\d+)\s*days?", q_lower)
+    n_days = int(days_match.group(1)) if days_match else None
+
+    top_match = re.search(
+        r"\b(?:top|highest|lowest|least|largest|smallest|fewest|which|show|first)\s+(\d+)\b|\b(\d+)\s+batches?\b",
+        q_lower,
+    )
+    n_limit = int(top_match.group(1) or top_match.group(2)) if top_match else 5
+    n_limit = max(1, min(n_limit, 50))
+
+    # Intent (c): Reorder / Low Stock Suggestions
+    if any(kw in q_lower for kw in ("reorder", "restock", "low stock", "purchase order", "po ", "running low")):
+        clauses = ["COALESCE(quarantined, 0) = 0", "quantity < ?"]
+        params: list = [int(low_stock_threshold)]
+        filter_notes = [f"qty < {low_stock_threshold}"]
+        if matched_sup:
+            clauses.append("supplier = ?")
+            params.append(matched_sup)
+            filter_notes.append(f"supplier = {matched_sup}")
+        if matched_cat:
+            clauses.append("category = ?")
+            params.append(matched_cat)
+            filter_notes.append(f"category = {matched_cat}")
+        if matched_mfr:
+            clauses.append("manufacturer = ?")
+            params.append(matched_mfr)
+            filter_notes.append(f"manufacturer = {matched_mfr}")
+
+        target_stock = 2 * int(low_stock_threshold)
+        sql = f"""
+SELECT batch_code, medicine_name, category, supplier, quantity,
+       {target_stock} - quantity AS suggested_reorder_qty,
+       unit_price,
+       ROUND(({target_stock} - quantity) * unit_price, 2) AS estimated_po_cost,
+       expiry_date
+FROM batches
+WHERE {' AND '.join(clauses)}
+ORDER BY quantity ASC, expiry_date ASC
+"""
+        df = _run_readonly_select(sql, tuple(params))
+        total_po = float(df["estimated_po_cost"].sum()) if not df.empty else 0.0
+        total_units = int(df["suggested_reorder_qty"].sum()) if not df.empty else 0
+        scope = f" from **{matched_sup}**" if matched_sup else ""
+        if df.empty:
+            summary = f"No non-quarantined batches{scope} are currently below your active low-stock threshold (**{low_stock_threshold} units**)."
+        else:
+            summary = (
+                f"Found **{len(df)}** active batch(es){scope} below **{low_stock_threshold} units**. "
+                f"Suggested reorder: **{total_units:,} units** to restore stock to **{target_stock} units** "
+                f"(estimated PO cost: **{format_inr(total_po)}**)."
+            )
+        return {
+            "summary": summary,
+            "df": _enrich_copilot_df(df, warning_days),
+            "sql_display": _format_sql_for_display(sql, tuple(params)),
+        }
+
+    # Intent (e): Top N highest-value or lowest-quantity batches
+    if any(kw in q_lower for kw in ("highest", "most valuable", "largest value", "top ")) and any(
+        kw in q_lower for kw in ("value", "money", "worth", "stock", "batch", "expensive", "price")
+    ):
+        clauses = ["1 = 1"]
+        params = []
+        if matched_cat:
+            clauses.append("category = ?")
+            params.append(matched_cat)
+        if matched_mfr:
+            clauses.append("manufacturer = ?")
+            params.append(matched_mfr)
+        if matched_sup:
+            clauses.append("supplier = ?")
+            params.append(matched_sup)
+        params.append(n_limit)
+        sql = f"""
+SELECT {base_cols}
+FROM batches
+WHERE {' AND '.join(clauses)}
+ORDER BY stock_value DESC
+LIMIT ?
+"""
+        df = _run_readonly_select(sql, tuple(params))
+        total_val = float(df["stock_value"].sum()) if not df.empty else 0.0
+        summary = (
+            f"Here are the **top {len(df)}** highest-value batch(es) in inventory, "
+            f"representing a combined value of **{format_inr(total_val)}**."
+        )
+        return {
+            "summary": summary,
+            "df": _enrich_copilot_df(df, warning_days),
+            "sql_display": _format_sql_for_display(sql, tuple(params)),
+        }
+
+    if any(kw in q_lower for kw in ("lowest", "least", "smallest", "fewest")):
+        clauses = ["1 = 1"]
+        params = []
+        if matched_cat:
+            clauses.append("category = ?")
+            params.append(matched_cat)
+        if matched_mfr:
+            clauses.append("manufacturer = ?")
+            params.append(matched_mfr)
+        if matched_sup:
+            clauses.append("supplier = ?")
+            params.append(matched_sup)
+        params.append(n_limit)
+        sql = f"""
+SELECT {base_cols}
+FROM batches
+WHERE {' AND '.join(clauses)}
+ORDER BY quantity ASC, expiry_date ASC
+LIMIT ?
+"""
+        df = _run_readonly_select(sql, tuple(params))
+        total_val = float(df["stock_value"].sum()) if not df.empty else 0.0
+        summary = (
+            f"Found the **{len(df)}** lowest-quantity batch(es) in stock "
+            f"(combined value: **{format_inr(total_val)}**)."
+        )
+        return {
+            "summary": summary,
+            "df": _enrich_copilot_df(df, warning_days),
+            "sql_display": _format_sql_for_display(sql, tuple(params)),
+        }
+
+    # Intent (a): Expiring within N days (optionally filtered by category / mfr / sup)
+    if ("expir" in q_lower or "shelf" in q_lower) and (
+        n_days is not None or "soon" in q_lower or "next" in q_lower or "within" in q_lower
+    ) and "expired" not in q_lower:
+        window = n_days if n_days is not None else int(warning_days)
+        cutoff_iso = (today + timedelta(days=window)).isoformat()
+        clauses = ["expiry_date >= ?", "expiry_date <= ?"]
+        params = [today_iso, cutoff_iso]
+        label_parts = []
+        if matched_cat:
+            clauses.append("category = ?")
+            params.append(matched_cat)
+            label_parts.append(matched_cat)
+        if matched_mfr:
+            clauses.append("manufacturer = ?")
+            params.append(matched_mfr)
+            label_parts.append(matched_mfr)
+        if matched_sup:
+            clauses.append("supplier = ?")
+            params.append(matched_sup)
+            label_parts.append(matched_sup)
+
+        sql = f"""
+SELECT {base_cols}
+FROM batches
+WHERE {' AND '.join(clauses)}
+ORDER BY expiry_date ASC, batch_code ASC
+"""
+        df = _run_readonly_select(sql, tuple(params))
+        total_val = float(df["stock_value"].sum()) if not df.empty else 0.0
+        scope_label = f" ({', '.join(label_parts)})" if label_parts else ""
+        if df.empty:
+            summary = f"No batches{scope_label} are expiring within the next **{window} days**."
+        else:
+            summary = (
+                f"Found **{len(df)}** batch(es){scope_label} expiring in the next **{window} days** "
+                f"(by {cutoff_iso}), worth **{format_inr(total_val)}**."
+            )
+        return {
+            "summary": summary,
+            "df": _enrich_copilot_df(df, warning_days),
+            "sql_display": _format_sql_for_display(sql, tuple(params)),
+        }
+
+    # Intent (d): Expired / Critical / Warning / Quarantined status queries
+    want_expired = "expired" in q_lower or "past expiry" in q_lower
+    want_quar = "quarantin" in q_lower or "recall" in q_lower or "hold" in q_lower
+    want_critical = "critical" in q_lower
+    want_warning = "warning" in q_lower
+    if want_expired or want_quar or want_critical or want_warning:
+        or_clauses = []
+        params = []
+        labels = []
+        if want_expired:
+            or_clauses.append("expiry_date < ?")
+            params.append(today_iso)
+            labels.append("Expired")
+        if want_quar:
+            or_clauses.append("COALESCE(quarantined, 0) = 1")
+            labels.append("Quarantined")
+        if want_critical:
+            crit_iso = (today + timedelta(days=CRITICAL_DAYS)).isoformat()
+            or_clauses.append("(expiry_date >= ? AND expiry_date <= ?)")
+            params.extend([today_iso, crit_iso])
+            labels.append(f"Critical (≤{CRITICAL_DAYS}d)")
+        if want_warning:
+            crit_iso = (today + timedelta(days=CRITICAL_DAYS)).isoformat()
+            warn_iso = (today + timedelta(days=int(warning_days))).isoformat()
+            or_clauses.append("(expiry_date > ? AND expiry_date <= ?)")
+            params.extend([crit_iso, warn_iso])
+            labels.append(f"Warning (≤{warning_days}d)")
+
+        where_parts = [f"({' OR '.join(or_clauses)})"]
+        if matched_cat:
+            where_parts.append("category = ?")
+            params.append(matched_cat)
+        if matched_mfr:
+            where_parts.append("manufacturer = ?")
+            params.append(matched_mfr)
+        if matched_sup:
+            where_parts.append("supplier = ?")
+            params.append(matched_sup)
+
+        sql = f"""
+SELECT {base_cols}
+FROM batches
+WHERE {' AND '.join(where_parts)}
+ORDER BY expiry_date ASC, batch_code ASC
+"""
+        df = _run_readonly_select(sql, tuple(params))
+        total_val = float(df["stock_value"].sum()) if not df.empty else 0.0
+        status_text = " / ".join(labels)
+        if df.empty:
+            summary = f"No batches currently match **{status_text}** status."
+        else:
+            summary = (
+                f"Found **{len(df)}** **{status_text}** batch(es) "
+                f"with a combined stock value of **{format_inr(total_val)}**."
+            )
+        return {
+            "summary": summary,
+            "df": _enrich_copilot_df(df, warning_days),
+            "sql_display": _format_sql_for_display(sql, tuple(params)),
+        }
+
+    # Intent (b): Total valuation / stock value by manufacturer, supplier, or category
+    if any(kw in q_lower for kw in ("total money", "money", "value", "worth", "valuation", "how much")):
+        clauses = ["1 = 1"]
+        params = []
+        scope_parts = []
+        if matched_mfr:
+            clauses.append("manufacturer = ?")
+            params.append(matched_mfr)
+            scope_parts.append(f"manufacturer **{matched_mfr}**")
+        if matched_sup:
+            clauses.append("supplier = ?")
+            params.append(matched_sup)
+            scope_parts.append(f"supplier **{matched_sup}**")
+        if matched_cat:
+            clauses.append("category = ?")
+            params.append(matched_cat)
+            scope_parts.append(f"category **{matched_cat}**")
+
+        sql = f"""
+SELECT {base_cols}
+FROM batches
+WHERE {' AND '.join(clauses)}
+ORDER BY stock_value DESC
+"""
+        df = _run_readonly_select(sql, tuple(params))
+        total_val = float(df["stock_value"].sum()) if not df.empty else 0.0
+        total_units = int(df["quantity"].sum()) if not df.empty else 0
+        scope_text = " for " + ", ".join(scope_parts) if scope_parts else " across all inventory"
+        summary = (
+            f"Total stock valuation{scope_text} is **{format_inr(total_val)}** "
+            f"across **{len(df)}** batch(es) (**{total_units:,}** total units)."
+        )
+        return {
+            "summary": summary,
+            "df": _enrich_copilot_df(df, warning_days),
+            "sql_display": _format_sql_for_display(sql, tuple(params)),
+        }
+
+    # Intent (f): General fallback search using LIKE ?
+    tokens = [
+        t for t in re.findall(r"[a-z0-9]+", q_lower)
+        if t not in COPILOT_STOPWORDS and len(t) >= 2
+    ]
+    if tokens:
+        token_clauses = []
+        params = []
+        for tok in tokens[:5]:
+            like_val = f"%{tok}%"
+            token_clauses.append(
+                "(LOWER(medicine_name) LIKE ? OR LOWER(batch_code) LIKE ? OR "
+                "LOWER(category) LIKE ? OR LOWER(manufacturer) LIKE ? OR LOWER(supplier) LIKE ?)"
+            )
+            params.extend([like_val] * 5)
+        where_sql = " AND ".join(token_clauses)
+        sql = f"""
+SELECT {base_cols}
+FROM batches
+WHERE {where_sql}
+ORDER BY expiry_date ASC
+"""
+        df = _run_readonly_select(sql, tuple(params))
+        # Relax to OR if AND found nothing
+        if df.empty and len(tokens) > 1:
+            where_sql = " OR ".join(token_clauses)
+            sql = f"""
+SELECT {base_cols}
+FROM batches
+WHERE {where_sql}
+ORDER BY expiry_date ASC
+"""
+            df = _run_readonly_select(sql, tuple(params))
+    else:
+        params = []
+        sql = f"""
+SELECT {base_cols}
+FROM batches
+ORDER BY expiry_date ASC
+LIMIT 10
+"""
+        df = _run_readonly_select(sql, tuple(params))
+
+    total_val = float(df["stock_value"].sum()) if not df.empty else 0.0
+    if df.empty:
+        summary = (
+            f"I couldn't find any batches matching **\"{q}\"**.\n\n"
+            "Try asking about expiring batches, manufacturer/supplier stock values, low-stock reorders, or expired/quarantined items."
+        )
+    else:
+        summary = (
+            f"Found **{len(df)}** matching batch(es) worth **{format_inr(total_val)}**."
+        )
+    return {
+        "summary": summary,
+        "df": _enrich_copilot_df(df, warning_days),
+        "sql_display": _format_sql_for_display(sql, tuple(params)),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Initialize Database & Enforce RBAC Login Gate
 # ---------------------------------------------------------------------------
 init_db()
@@ -1712,7 +2236,7 @@ with st.sidebar:
         unsafe_allow_html=True,
     )
     if st.button("🚪 Logout", width="stretch", key="sidebar_logout"):
-        for key in ["authenticated", "username", "role", "last_added_qr"]:
+        for key in ["authenticated", "username", "role", "last_added_qr", "copilot_messages"]:
             st.session_state.pop(key, None)
         st.rerun()
 
@@ -3250,6 +3774,7 @@ elif page == "Audit Log":
             height=480,
         )
 
+
 # ---------------------------------------------------------------------------
 # Subtle Global Footer Caption
 # ---------------------------------------------------------------------------
@@ -3257,3 +3782,255 @@ st.markdown(
     '<div class="pt-footer">PharmaTrack &bull; Batch &amp; Expiry Inventory Management System</div>',
     unsafe_allow_html=True,
 )
+
+
+# ---------------------------------------------------------------------------
+# Floating Mini Chatbot Window ("PharmaTrack Copilot" — Hybrid Gemini + SQL)
+# ---------------------------------------------------------------------------
+def _get_gemini_api_key() -> Optional[str]:
+    """Read GEMINI_API_KEY securely from st.secrets or environment variables."""
+    try:
+        secret_key = st.secrets.get("GEMINI_API_KEY")
+        if secret_key and str(secret_key).strip():
+            return str(secret_key).strip()
+    except Exception:
+        pass
+    env_key = os.getenv("GEMINI_API_KEY", "").strip()
+    return env_key if env_key else None
+
+
+def _build_live_inventory_context(
+    df: pd.DataFrame,
+    low_stock_threshold: int,
+    warning_days: int,
+) -> str:
+    """Build a compact plain-text snapshot of live SQLite inventory for Gemini."""
+    if df.empty:
+        return "Inventory is currently empty."
+
+    total_batches = len(df)
+    total_value = float(df["total_value"].sum())
+    expired = df[df["expiry_status"] == STATUS_EXPIRED]
+    critical = df[df["expiry_status"] == STATUS_CRITICAL]
+    quarantined = df[df["quarantined"] == 1]
+    low_stock = df[(df["quarantined"] == 0) & (df["quantity"] < low_stock_threshold)]
+
+    cat_lines = [
+        f"- {cat}: {int(grp['quantity'].sum())} units, {format_inr(float(grp['total_value'].sum()))}"
+        for cat, grp in df.groupby("category")
+    ]
+    sup_lines = [
+        f"- {sup}: {int(len(grp))} batch(es), {format_inr(float(grp['total_value'].sum()))}"
+        for sup, grp in df.groupby("supplier")
+    ]
+
+    def _fmt_rows(sub: pd.DataFrame, limit: int = 12) -> str:
+        if sub.empty:
+            return "  None"
+        return "\n".join(
+            f"  - {r['batch_code']} | {r['medicine_name']} ({r['category']}) | "
+            f"Qty: {int(r['quantity'])} | Value: {format_inr(float(r['total_value']))} | "
+            f"Expiry: {r['expiry_date']} ({int(r['days_left']):+d}d) | Supplier: {r['supplier']}"
+            for _, r in sub.head(limit).iterrows()
+        )
+
+    return (
+        f"Reference Date: {date.today().isoformat()}\n"
+        f"Active Alert Settings: Low Stock < {low_stock_threshold} units | Warning Window <= {warning_days} days\n"
+        f"Totals: {total_batches} batches, {int(df['quantity'].sum())} units, Total Value: {format_inr(total_value)}\n"
+        f"Counts: {len(expired)} Expired | {len(critical)} Critical (<=30d) | {len(quarantined)} Quarantined | {len(low_stock)} Low Stock\n\n"
+        f"Category Totals:\n" + "\n".join(cat_lines) + "\n\n"
+        f"Supplier Totals:\n" + "\n".join(sup_lines) + "\n\n"
+        f"Expired Batches:\n{_fmt_rows(expired)}\n\n"
+        f"Critical Batches (<=30d):\n{_fmt_rows(critical)}\n\n"
+        f"Quarantined Batches:\n{_fmt_rows(quarantined)}\n\n"
+        f"Low Stock Active Batches (<{low_stock_threshold} units):\n{_fmt_rows(low_stock)}"
+    )
+
+
+def _ask_copilot_hybrid(
+    question: str,
+    df: pd.DataFrame,
+    low_stock_threshold: int,
+    warning_days: int,
+    api_key: Optional[str],
+) -> dict:
+    """
+    Answer using Gemini (gemini-2.5-flash) when GEMINI_API_KEY is available;
+    gracefully fall back to deterministic read-only parameterized SQL otherwise.
+    """
+    if api_key:
+        try:
+            from google import genai
+            from google.genai import types
+
+            client = genai.Client(api_key=api_key)
+            context = _build_live_inventory_context(df, low_stock_threshold, warning_days)
+            sys_prompt = (
+                "You are PharmaTrack Copilot, a sharp pharmaceutical inventory analyst. "
+                "Answer concisely using exact INR ₹ figures, batch codes, and actionable "
+                "FEFO/restock advice based ONLY on the provided live inventory snapshot. "
+                "Never invent batch codes or numbers not present in the snapshot."
+            )
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=f"LIVE INVENTORY SNAPSHOT:\n{context}\n\nUSER QUESTION:\n{question}",
+                config=types.GenerateContentConfig(
+                    system_instruction=sys_prompt,
+                    temperature=0.2,
+                ),
+            )
+            text = (response.text or "").strip()
+            if text:
+                return {"summary": text, "df": None, "sql_display": None, "mode": "Gemini"}
+        except Exception:
+            pass
+
+    # Safe deterministic offline SQL fallback
+    res = parse_inventory_query(
+        question,
+        low_stock_threshold=low_stock_threshold,
+        warning_days=warning_days,
+    )
+    res["mode"] = "SQL"
+    return res
+
+
+def render_floating_copilot(
+    df_live: pd.DataFrame,
+    low_stock_threshold: int,
+    warning_days: int,
+) -> None:
+    """Render a floating bottom-right popover mini chatbot on every logged-in page."""
+    if "copilot_messages" not in st.session_state:
+        st.session_state["copilot_messages"] = []
+
+    api_key = _get_gemini_api_key()
+    badge_html = (
+        '<span class="copilot-badge-online">Online &bull; Gemini</span>'
+        if api_key
+        else '<span class="copilot-badge-offline">Offline &bull; Smart SQL</span>'
+    )
+
+    with st.popover("💬 Ask Copilot"):
+        h_left, h_right = st.columns([3.4, 1], vertical_alignment="center")
+        with h_left:
+            st.markdown(
+                f"<div style='font-weight:700; font-size:0.95rem; color:#0B3A63;'>"
+                f"PharmaTrack AI Copilot</div>{badge_html}",
+                unsafe_allow_html=True,
+            )
+        with h_right:
+            if st.button("Clear", key="mini_copilot_clear", width="stretch"):
+                st.session_state["copilot_messages"] = []
+                st.rerun()
+
+        st.markdown("<div style='height:0.3rem;'></div>", unsafe_allow_html=True)
+
+        # 3 compact one-click starter prompt buttons
+        starter_prompts = [
+            "Which antibiotics expire soon?",
+            "Value at risk right now?",
+            "What should I reorder?",
+        ]
+        triggered: Optional[str] = None
+        for idx, sp in enumerate(starter_prompts):
+            if st.button(sp, key=f"mini_sp_{idx}", width="stretch"):
+                triggered = sp
+
+        # Scrollable chat history container
+        chat_box = st.container(height=280, border=True)
+        with chat_box:
+            if not st.session_state["copilot_messages"]:
+                st.caption(
+                    "Ask about expiring batches, stock valuation, quarantined holds, or restock needs."
+                )
+            for msg in st.session_state["copilot_messages"]:
+                with st.chat_message(msg["role"]):
+                    if msg["role"] == "user":
+                        st.markdown(msg["content"])
+                    else:
+                        st.markdown(msg["summary"])
+                        res_df = msg.get("df")
+                        if isinstance(res_df, pd.DataFrame) and not res_df.empty:
+                            cols_keep = [
+                                c
+                                for c in [
+                                    "batch_code",
+                                    "medicine_name",
+                                    "quantity",
+                                    "stock_value",
+                                    "suggested_reorder_qty",
+                                    "estimated_po_cost",
+                                    "expiry_date",
+                                    "status",
+                                ]
+                                if c in res_df.columns
+                            ]
+                            mini_df = res_df[cols_keep].head(10).rename(
+                                columns={
+                                    "batch_code": "Batch",
+                                    "medicine_name": "Medicine",
+                                    "quantity": "Qty",
+                                    "stock_value": "Value (₹)",
+                                    "suggested_reorder_qty": "Reorder",
+                                    "estimated_po_cost": "PO (₹)",
+                                    "expiry_date": "Expiry",
+                                    "status": "Status",
+                                }
+                            )
+                            st.dataframe(mini_df, width="stretch", hide_index=True)
+                        if msg.get("sql_display"):
+                            with st.expander("View SQL", expanded=False):
+                                st.code(msg["sql_display"], language="sql")
+
+        user_q = st.chat_input(
+            "Ask anything about your stock...",
+            key="mini_copilot_input",
+        )
+        active_q = triggered or user_q
+        if active_q:
+            st.session_state["copilot_messages"].append(
+                {"role": "user", "content": active_q}
+            )
+            # Quick special handling for "Value at risk right now?" in offline SQL mode
+            if not api_key and "value at risk" in active_q.lower():
+                at_risk_df = df_live[
+                    df_live["expiry_status"].isin([STATUS_EXPIRED, STATUS_CRITICAL])
+                    | (df_live["quarantined"] == 1)
+                ].copy()
+                risk_val = float(at_risk_df["total_value"].sum()) if not at_risk_df.empty else 0.0
+                result = {
+                    "summary": (
+                        f"Total **value at risk** (Expired, Critical ≤{CRITICAL_DAYS}d, or Quarantined) is "
+                        f"**{format_inr(risk_val)}** across **{len(at_risk_df)}** batch(es)."
+                    ),
+                    "df": at_risk_df.rename(columns={"total_value": "stock_value"}),
+                    "sql_display": (
+                        "SELECT batch_code, medicine_name, quantity, ROUND(quantity * unit_price, 2) AS stock_value, expiry_date\n"
+                        "FROM batches\n"
+                        "WHERE expiry_date <= date('now', '+30 days') OR COALESCE(quarantined, 0) = 1\n"
+                        "ORDER BY expiry_date ASC;"
+                    ),
+                }
+            else:
+                result = _ask_copilot_hybrid(
+                    question=active_q,
+                    df=df_live,
+                    low_stock_threshold=low_stock_threshold,
+                    warning_days=warning_days,
+                    api_key=api_key,
+                )
+
+            st.session_state["copilot_messages"].append(
+                {
+                    "role": "assistant",
+                    "summary": result["summary"],
+                    "df": result.get("df"),
+                    "sql_display": result.get("sql_display"),
+                }
+            )
+            st.rerun()
+
+
+render_floating_copilot(df_all, low_stock_threshold, warning_days)
