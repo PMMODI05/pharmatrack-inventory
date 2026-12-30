@@ -58,6 +58,8 @@ AUDIT_ACTIONS = [
     "DISPATCH",
     "QUARANTINE",
     "RELEASE_QUARANTINE",
+    "TRANSFER",
+    "CLEARANCE",
     "PDF_EXPORT",
 ]
 
@@ -1652,9 +1654,106 @@ def style_action_cell(val: str) -> str:
         "DISPATCH": "background-color: #E0F2FE; color: #075985; font-weight: 700;",
         "QUARANTINE": "background-color: #F3E8FF; color: #6B21A8; font-weight: 700;",
         "RELEASE_QUARANTINE": "background-color: #DCFCE7; color: #166534; font-weight: 700;",
+        "TRANSFER": "background-color: #CFFAFE; color: #155E75; font-weight: 700;",
+        "CLEARANCE": "background-color: #FFEDD5; color: #9A3412; font-weight: 700;",
         "PDF_EXPORT": "background-color: #E2E8F0; color: #334155; font-weight: 700;",
     }
     return styles.get(val, "")
+
+
+# ---------------------------------------------------------------------------
+# Near-Expiry Discount & Inter-Branch Transfer Recovery Helpers
+# ---------------------------------------------------------------------------
+SISTER_BRANCHES = [
+    "Vadodara Central Hospital",
+    "Ahmedabad Metro Pharmacy",
+    "Surat Trauma Care",
+]
+BRANCH_BY_CATEGORY = {
+    "Antibiotics": "Surat Trauma Care",
+    "Injectables": "Surat Trauma Care",
+    "Cardiovascular": "Vadodara Central Hospital",
+    "Vitamins": "Vadodara Central Hospital",
+    "Analgesics": "Ahmedabad Metro Pharmacy",
+    "Antacids": "Ahmedabad Metro Pharmacy",
+}
+
+
+def build_expiry_recovery_plan(
+    df_all: pd.DataFrame,
+    warning_days: int,
+) -> pd.DataFrame:
+    """
+    Build deterministic recovery pricing & inter-branch transfer recommendations
+    for non-quarantined, non-expired batches within warning_days.
+    """
+    if df_all.empty:
+        return pd.DataFrame()
+
+    near_exp = df_all[
+        (df_all["quarantined"] == 0)
+        & (df_all["days_left"] >= 0)
+        & (df_all["days_left"] <= int(warning_days))
+        & (df_all["quantity"] > 0)
+    ].copy()
+
+    if near_exp.empty:
+        return pd.DataFrame()
+
+    zones = []
+    discounts = []
+    branches = []
+    actions = []
+    recovery_vals = []
+    loss_vals = []
+
+    for _, row in near_exp.iterrows():
+        days_left = int(row["days_left"])
+        cat = str(row["category"])
+        code = str(row["batch_code"])
+        orig_val = float(row["total_value"])
+
+        # Deterministic sister branch match by category (hash fallback for custom categories)
+        branch = BRANCH_BY_CATEGORY.get(cat)
+        if not branch:
+            branch_idx = int(hashlib.md5(code.encode("utf-8")).hexdigest(), 16) % len(SISTER_BRANCHES)
+            branch = SISTER_BRANCHES[branch_idx]
+
+        if days_left <= CRITICAL_DAYS:
+            zone = f"Critical (≤{CRITICAL_DAYS}d)"
+            discount_pct = 35
+            action = (
+                "Express Transfer"
+                if orig_val >= 15000
+                else "Urgent Clearance (35% Off)"
+            )
+        else:
+            zone = f"Warning (≤{int(warning_days)}d)"
+            discount_pct = 20
+            action = (
+                "Transfer to High-Demand Branch"
+                if days_left >= 60
+                else "Clearance Sale (20% Off)"
+            )
+
+        rec_val = round(orig_val * (1.0 - discount_pct / 100.0), 2)
+        est_loss = round(orig_val - rec_val, 2)
+
+        zones.append(zone)
+        discounts.append(discount_pct)
+        branches.append(branch)
+        actions.append(action)
+        recovery_vals.append(rec_val)
+        loss_vals.append(est_loss)
+
+    near_exp["zone"] = zones
+    near_exp["discount_pct"] = discounts
+    near_exp["target_branch"] = branches
+    near_exp["recommended_action"] = actions
+    near_exp["recovery_value"] = recovery_vals
+    near_exp["estimated_loss"] = loss_vals
+    near_exp = near_exp.sort_values(["days_left", "total_value"], ascending=[True, False])
+    return near_exp
 
 
 def render_header(title: str, subtitle: str, badge_text: Optional[str] = None) -> None:
@@ -2279,6 +2378,7 @@ with st.sidebar:
             "Add New Batch",
             "Manage & Update",
             "Restock Orders",
+            "Expiry Recovery",
             "Audit Log",
         ]
         if is_admin
@@ -2287,6 +2387,7 @@ with st.sidebar:
             "Inventory Table",
             "FEFO Dispatch",
             "Add New Batch",
+            "Expiry Recovery",
         ]
     )
 
@@ -3688,7 +3789,297 @@ elif page == "Restock Orders":
 
 
 # ---------------------------------------------------------------------------
-# PAGE 7: AUDIT LOG
+# PAGE 7: EXPIRY RECOVERY (Near-Expiry Discount & Transfer Marketplace)
+# ---------------------------------------------------------------------------
+elif page == "Expiry Recovery":
+    render_header(
+        "Near-Expiry Discount & Transfer Marketplace",
+        f"Recover value from Warning (≤ {warning_days}d) and Critical (≤ {CRITICAL_DAYS}d) stock through inter-branch transfers or tiered clearance pricing.",
+        "Revenue Recovery",
+    )
+
+    recovery_df = build_expiry_recovery_plan(df_all, warning_days)
+
+    # Mini tiered discount legend
+    st.markdown(
+        f"""
+        <div style="margin-bottom:0.85rem; font-size:0.83rem; color:#334155;">
+            <strong>Tiered Clearance Rules:</strong> &nbsp;
+            <span class="status-pill pill-critical">Critical (≤{CRITICAL_DAYS}d): 35% Discount &rarr; 65% Recovery</span>
+            <span class="status-pill pill-warning">Warning ({CRITICAL_DAYS + 1}–{warning_days}d): 20% Discount &rarr; 80% Recovery</span>
+            <span class="status-pill pill-safe">Inter-Branch Transfer: Up to 100% Value Preserved</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if recovery_df.empty:
+        st.success(
+            f"Great news! There are no non-quarantined batches expiring within the next **{warning_days} days**."
+        )
+        st.stop()
+
+    total_risk = float(recovery_df["total_value"].sum())
+    total_recovery = float(recovery_df["recovery_value"].sum())
+    total_loss = float(recovery_df["estimated_loss"].sum())
+    n_crit_rec = int((recovery_df["days_left"] <= CRITICAL_DAYS).sum())
+    n_warn_rec = int((recovery_df["days_left"] > CRITICAL_DAYS).sum())
+    recovery_pct = (total_recovery / total_risk * 100.0) if total_risk > 0 else 0.0
+
+    # 4 Executive Recovery KPI Cards
+    rk1, rk2, rk3, rk4 = st.columns(4, gap="medium")
+    with rk1:
+        st.markdown(
+            kpi_card(
+                "VALUE AT RISK (INR)",
+                format_inr(total_risk),
+                f"Active Warning + Critical (≤{warning_days}d)",
+                "#DC2626",
+            ),
+            unsafe_allow_html=True,
+        )
+    with rk2:
+        st.markdown(
+            kpi_card(
+                "PROJECTED CLEARANCE RECOVERY",
+                format_inr(total_recovery),
+                f"{recovery_pct:.1f}% blended recovery rate",
+                "#0D9488",
+            ),
+            unsafe_allow_html=True,
+        )
+    with rk3:
+        st.markdown(
+            kpi_card(
+                "POTENTIAL WRITE-OFF AVOIDED",
+                format_inr(total_recovery),
+                f"Net discount loss absorbed: {format_inr(total_loss)}",
+                "#0F4C81",
+            ),
+            unsafe_allow_html=True,
+        )
+    with rk4:
+        st.markdown(
+            kpi_card(
+                "ACTIONABLE BATCHES",
+                f"{len(recovery_df)}",
+                f"{n_crit_rec} Critical · {n_warn_rec} Warning",
+                "#D97706",
+            ),
+            unsafe_allow_html=True,
+        )
+
+    st.markdown("<div style='height: 1rem;'></div>", unsafe_allow_html=True)
+
+    # Grouped Bar Chart comparing Original Risk vs Clearance Recovery vs Net Loss by Category
+    st.markdown(
+        """
+        <div class="pt-card">
+            <div class="pt-section-title">Recovery Comparison by Therapeutic Category (INR)</div>
+            <div class="pt-section-sub">Original value at risk compared against projected clearance recovery and net loss absorbed</div>
+        """,
+        unsafe_allow_html=True,
+    )
+    cat_rec = (
+        recovery_df.groupby("category", as_index=False)
+        .agg(
+            original_val=("total_value", "sum"),
+            recovery_val=("recovery_value", "sum"),
+            loss_val=("estimated_loss", "sum"),
+        )
+        .sort_values("original_val", ascending=False)
+    )
+    fig_rec = go.Figure(
+        data=[
+            go.Bar(
+                name="Original Value at Risk (₹)",
+                x=cat_rec["category"],
+                y=cat_rec["original_val"],
+                marker_color="#0F4C81",
+                hovertemplate="<b>%{x}</b><br>Original Value: ₹%{y:,.2f}<extra></extra>",
+            ),
+            go.Bar(
+                name="Clearance Recovery (₹)",
+                x=cat_rec["category"],
+                y=cat_rec["recovery_val"],
+                marker_color="#0D9488",
+                hovertemplate="<b>%{x}</b><br>Clearance Recovery: ₹%{y:,.2f}<extra></extra>",
+            ),
+            go.Bar(
+                name="Net Loss Absorbed (₹)",
+                x=cat_rec["category"],
+                y=cat_rec["loss_val"],
+                marker_color="#EA580C",
+                hovertemplate="<b>%{x}</b><br>Net Loss Absorbed: ₹%{y:,.2f}<extra></extra>",
+            ),
+        ]
+    )
+    fig_rec.update_layout(
+        barmode="group",
+        height=330,
+        margin=dict(l=16, r=16, t=18, b=46),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="center", x=0.5),
+        xaxis=dict(title="", showgrid=False, tickfont=dict(size=12, color="#334155")),
+        yaxis=dict(
+            title="INR (₹)",
+            gridcolor="#E2E8F0",
+            zeroline=False,
+            tickfont=dict(size=11, color="#475569"),
+        ),
+    )
+    st.plotly_chart(fig_rec, width="stretch")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    # Export table & CSV download
+    export_recovery = recovery_df[
+        [
+            "batch_code",
+            "medicine_name",
+            "category",
+            "days_left",
+            "zone",
+            "quantity",
+            "total_value",
+            "recommended_action",
+            "target_branch",
+            "discount_pct",
+            "recovery_value",
+            "estimated_loss",
+        ]
+    ].rename(
+        columns={
+            "batch_code": "Batch Code",
+            "medicine_name": "Medicine Name",
+            "category": "Category",
+            "days_left": "Days Left",
+            "zone": "Zone",
+            "quantity": "Qty",
+            "total_value": "Original Value (₹)",
+            "recommended_action": "Recommended Action",
+            "target_branch": "Target Branch",
+            "discount_pct": "Discount %",
+            "recovery_value": "Recovery Value (₹)",
+            "estimated_loss": "Estimated Loss (₹)",
+        }
+    )
+
+    tb_left, tb_right = st.columns([3.2, 1.3], vertical_alignment="center")
+    with tb_left:
+        st.markdown("#### Interactive Recovery Marketplace")
+    with tb_right:
+        st.download_button(
+            label="📥 Download Recovery Plan CSV",
+            data=export_recovery.to_csv(index=False).encode("utf-8"),
+            file_name=f"pharmatrack_expiry_recovery_{date.today().isoformat()}.csv",
+            mime="text/csv",
+            width="stretch",
+        )
+
+    def _style_zone(val: str) -> str:
+        if "Critical" in str(val):
+            return "background-color: #FFEDD5; color: #9A3412; font-weight: 700;"
+        return "background-color: #FEF3C7; color: #92400E; font-weight: 600;"
+
+    styled_rec = (
+        export_recovery.style.map(_style_zone, subset=["Zone"])
+        .format(
+            {
+                "Days Left": "{:+d}",
+                "Qty": "{:,}",
+                "Original Value (₹)": "₹{:,.2f}",
+                "Discount %": "{:d}%",
+                "Recovery Value (₹)": "₹{:,.2f}",
+                "Estimated Loss (₹)": "₹{:,.2f}",
+            }
+        )
+    )
+    st.dataframe(styled_rec, width="stretch", hide_index=True)
+
+    # Interactive Simulate Recovery Action panel
+    st.markdown("<div style='height: 0.75rem;'></div>", unsafe_allow_html=True)
+    st.markdown("#### ⚡ Simulate Recovery Action")
+    rec_codes = recovery_df["batch_code"].tolist()
+    rec_label_map = {
+        r["batch_code"]: f"{r['batch_code']}  —  {r['medicine_name']} ({int(r['days_left']):+d}d · {r['target_branch']})"
+        for _, r in recovery_df.iterrows()
+    }
+
+    with st.container(border=True):
+        sel_rec_code = st.selectbox(
+            "Select Near-Expiry Batch",
+            options=rec_codes,
+            format_func=lambda c: rec_label_map[c],
+            key="recovery_batch_select",
+        )
+        sel_rec_row = recovery_df[recovery_df["batch_code"] == sel_rec_code].iloc[0]
+
+        st.markdown(
+            f"""
+            <div style="font-size:0.86rem; color:#334155; margin-bottom:0.65rem;">
+                <strong>Target Branch:</strong> {sel_rec_row['target_branch']} &nbsp;·&nbsp;
+                <strong>Recommended:</strong> {sel_rec_row['recommended_action']} &nbsp;·&nbsp;
+                <strong>Original Value:</strong> {format_inr(float(sel_rec_row['total_value']))} &nbsp;·&nbsp;
+                <strong>Clearance Recovery ({int(sel_rec_row['discount_pct'])}% off):</strong> {format_inr(float(sel_rec_row['recovery_value']))}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        act_c1, act_c2 = st.columns(2, gap="medium")
+        with act_c1:
+            if st.button(
+                "🚚 Approve Inter-Branch Transfer",
+                type="primary",
+                width="stretch",
+                key="btn_sim_transfer",
+            ):
+                log_audit_event(
+                    action="TRANSFER",
+                    batch_code=sel_rec_code,
+                    details=(
+                        f"Approved inter-branch transfer of {sel_rec_row['medicine_name']} "
+                        f"({int(sel_rec_row['quantity'])} units) to {sel_rec_row['target_branch']} | "
+                        f"Value saved: ₹{float(sel_rec_row['total_value']):,.2f}"
+                    ),
+                )
+                st.toast(
+                    f"Transfer approved for {sel_rec_code} → {sel_rec_row['target_branch']}!",
+                    icon="🚚",
+                )
+                st.success(
+                    f"Logged **`TRANSFER`** for **`{sel_rec_code}`** → **{sel_rec_row['target_branch']}** "
+                    f"(value saved: **{format_inr(float(sel_rec_row['total_value']))}**)."
+                )
+        with act_c2:
+            if st.button(
+                "🏷️ Publish Clearance Discount",
+                type="secondary",
+                width="stretch",
+                key="btn_sim_clearance",
+            ):
+                log_audit_event(
+                    action="CLEARANCE",
+                    batch_code=sel_rec_code,
+                    details=(
+                        f"Published {int(sel_rec_row['discount_pct'])}% clearance discount for "
+                        f"{sel_rec_row['medicine_name']} ({int(sel_rec_row['quantity'])} units) | "
+                        f"Projected recovery: ₹{float(sel_rec_row['recovery_value']):,.2f}"
+                    ),
+                )
+                st.toast(
+                    f"Published {int(sel_rec_row['discount_pct'])}% clearance for {sel_rec_code}!",
+                    icon="🏷️",
+                )
+                st.success(
+                    f"Logged **`CLEARANCE`** for **`{sel_rec_code}`** at **{int(sel_rec_row['discount_pct'])}% off** "
+                    f"(projected recovery: **{format_inr(float(sel_rec_row['recovery_value']))}**)."
+                )
+
+
+# ---------------------------------------------------------------------------
+# PAGE 8: AUDIT LOG
 # ---------------------------------------------------------------------------
 elif page == "Audit Log":
     if not is_admin:
