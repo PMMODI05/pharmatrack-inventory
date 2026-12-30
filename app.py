@@ -2125,10 +2125,10 @@ ORDER BY stock_value DESC
             "sql_display": _format_sql_for_display(sql, tuple(params)),
         }
 
-    # Intent (f): General listing questions ("which medicines are here", "list all medicines", "show all batches", "what is in stock")
+    # Intent (f): General listing questions ("names of medicines", "which medicines", "available here", "list all", etc.)
     is_list_all = bool(
         re.search(
-            r"\b(list all|show all|all medicines|all batches|what(?:'s| is) in stock|which medicines|what medicines|available medicines|medicines (?:are )?here|entire inventory|full inventory)\b",
+            r"\b(list all|show all|all medicines|all batches|what(?:'s| is) in stock|which medicines|what medicines|names of medicines|medicine names|available medicines|available here|medicines (?:are )?(?:available )?here|entire inventory|full inventory)\b",
             q_lower,
         )
     )
@@ -3859,10 +3859,8 @@ def _build_live_inventory_context(
         view = sub if limit is None else sub.head(limit)
         return "\n".join(
             f"  - {r['batch_code']} | {r['medicine_name']} | {r['category']} | "
-            f"Mfr: {r['manufacturer']} | Qty: {int(r['quantity'])} | "
-            f"Unit: {format_inr(float(r['unit_price']))} | Value: {format_inr(float(r['total_value']))} | "
-            f"Expiry: {r['expiry_date']} ({int(r['days_left']):+d}d) | Status: {r['status']} | "
-            f"Supplier: {r['supplier']}"
+            f"{int(r['quantity'])} units | ₹{float(r['unit_price']):,.2f} | "
+            f"{r['expiry_date']} | {r['status']} | {r['supplier']}"
             for _, r in view.iterrows()
         )
 
