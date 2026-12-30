@@ -121,42 +121,33 @@ CUSTOM_CSS = """
         letter-spacing: 0.01em;
     }
 
-    /* Floating Bottom-Right PharmaTrack Copilot Popover */
-    div[data-testid="stPopover"] {
+    /* Floating Bottom-Right PharmaTrack Copilot Button (above "Manage app") */
+    .st-key-floating_copilot_btn {
         position: fixed !important;
-        bottom: 22px !important;
-        right: 26px !important;
+        bottom: 64px !important;
+        right: 24px !important;
         z-index: 9999 !important;
         width: auto !important;
     }
-    div[data-testid="stPopover"] > button {
+    .st-key-floating_copilot_btn button {
         background: linear-gradient(135deg, #0B3A63 0%, #0D9488 100%) !important;
         color: #FFFFFF !important;
         border: 1px solid rgba(255, 255, 255, 0.25) !important;
         border-radius: 999px !important;
-        padding: 0.6rem 1.2rem !important;
+        padding: 0.6rem 1.25rem !important;
         font-weight: 700 !important;
-        font-size: 0.88rem !important;
+        font-size: 0.9rem !important;
         box-shadow: 0 8px 24px rgba(11, 58, 99, 0.28) !important;
         transition: transform 0.18s ease, box-shadow 0.2s ease !important;
     }
-    div[data-testid="stPopover"] > button:hover {
+    .st-key-floating_copilot_btn button:hover {
         transform: translateY(-2px) !important;
-        box-shadow: 0 12px 28px rgba(11, 58, 99, 0.36) !important;
+        box-shadow: 0 12px 28px rgba(11, 58, 99, 0.38) !important;
     }
-    div[data-testid="stPopover"] > button p,
-    div[data-testid="stPopover"] > button span,
-    div[data-testid="stPopover"] > button svg {
+    .st-key-floating_copilot_btn button p,
+    .st-key-floating_copilot_btn button span,
+    .st-key-floating_copilot_btn button div {
         color: #FFFFFF !important;
-        fill: #FFFFFF !important;
-    }
-    div[data-testid="stPopoverBody"] {
-        width: 390px !important;
-        max-width: 92vw !important;
-        border-radius: 14px !important;
-        border: 1px solid #CBD5E1 !important;
-        box-shadow: 0 16px 40px rgba(15, 23, 42, 0.18) !important;
-        padding: 0.85rem 0.9rem !important;
     }
     .copilot-badge-online {
         display: inline-block;
@@ -3896,12 +3887,13 @@ def _ask_copilot_hybrid(
     return res
 
 
-def render_floating_copilot(
+@st.dialog("PharmaTrack AI Copilot", width="large")
+def open_copilot_dialog(
     df_live: pd.DataFrame,
     low_stock_threshold: int,
     warning_days: int,
 ) -> None:
-    """Render a floating bottom-right popover mini chatbot on every logged-in page."""
+    """Wide, centered modal chatbot dialog with Gemini + Safe Offline SQL."""
     if "copilot_messages" not in st.session_state:
         st.session_state["copilot_messages"] = []
 
@@ -3912,125 +3904,145 @@ def render_floating_copilot(
         else '<span class="copilot-badge-offline">Offline &bull; Smart SQL</span>'
     )
 
-    with st.popover("💬 Ask Copilot"):
-        h_left, h_right = st.columns([3.4, 1], vertical_alignment="center")
-        with h_left:
-            st.markdown(
-                f"<div style='font-weight:700; font-size:0.95rem; color:#0B3A63;'>"
-                f"PharmaTrack AI Copilot</div>{badge_html}",
-                unsafe_allow_html=True,
-            )
-        with h_right:
-            if st.button("Clear", key="mini_copilot_clear", width="stretch"):
-                st.session_state["copilot_messages"] = []
-                st.rerun()
+    h_left, h_right = st.columns([4.5, 1], vertical_alignment="center")
+    with h_left:
+        st.markdown(
+            f"{badge_html} &nbsp; <span style='font-size:0.82rem; color:#64748B;'>"
+            "Ask about expiring batches, stock value, quarantined holds, or restock orders.</span>",
+            unsafe_allow_html=True,
+        )
+    with h_right:
+        if st.button("Clear", key="dlg_copilot_clear", width="stretch"):
+            st.session_state["copilot_messages"] = []
+            st.rerun(scope="fragment")
 
-        st.markdown("<div style='height:0.3rem;'></div>", unsafe_allow_html=True)
-
-        # 3 compact one-click starter prompt buttons
-        starter_prompts = [
-            "Which antibiotics expire soon?",
-            "Value at risk right now?",
-            "What should I reorder?",
-        ]
-        triggered: Optional[str] = None
-        for idx, sp in enumerate(starter_prompts):
-            if st.button(sp, key=f"mini_sp_{idx}", width="stretch"):
+    # 3 quick-prompt buttons in a horizontal row
+    starter_prompts = [
+        "Which antibiotics expire soon?",
+        "Value at risk right now?",
+        "What should I reorder?",
+    ]
+    triggered: Optional[str] = None
+    sp_cols = st.columns(3, gap="small")
+    for idx, sp in enumerate(starter_prompts):
+        with sp_cols[idx]:
+            if st.button(sp, key=f"dlg_sp_{idx}", width="stretch"):
                 triggered = sp
 
-        # Scrollable chat history container
-        chat_box = st.container(height=280, border=True)
-        with chat_box:
-            if not st.session_state["copilot_messages"]:
-                st.caption(
-                    "Ask about expiring batches, stock valuation, quarantined holds, or restock needs."
-                )
-            for msg in st.session_state["copilot_messages"]:
-                with st.chat_message(msg["role"]):
-                    if msg["role"] == "user":
-                        st.markdown(msg["content"])
-                    else:
-                        st.markdown(msg["summary"])
-                        res_df = msg.get("df")
-                        if isinstance(res_df, pd.DataFrame) and not res_df.empty:
-                            cols_keep = [
-                                c
-                                for c in [
-                                    "batch_code",
-                                    "medicine_name",
-                                    "quantity",
-                                    "stock_value",
-                                    "suggested_reorder_qty",
-                                    "estimated_po_cost",
-                                    "expiry_date",
-                                    "status",
-                                ]
-                                if c in res_df.columns
+    # Scrollable chat messages container
+    chat_box = st.container(height=360, border=True)
+    with chat_box:
+        if not st.session_state["copilot_messages"]:
+            st.caption(
+                "Click a quick prompt above or type your own question below to query live inventory data."
+            )
+        for msg in st.session_state["copilot_messages"]:
+            with st.chat_message(msg["role"]):
+                if msg["role"] == "user":
+                    st.markdown(msg["content"])
+                else:
+                    st.markdown(msg["summary"])
+                    res_df = msg.get("df")
+                    if isinstance(res_df, pd.DataFrame) and not res_df.empty:
+                        cols_keep = [
+                            c
+                            for c in [
+                                "batch_code",
+                                "medicine_name",
+                                "quantity",
+                                "stock_value",
+                                "suggested_reorder_qty",
+                                "estimated_po_cost",
+                                "expiry_date",
+                                "status",
                             ]
-                            mini_df = res_df[cols_keep].head(10).rename(
-                                columns={
-                                    "batch_code": "Batch",
-                                    "medicine_name": "Medicine",
-                                    "quantity": "Qty",
-                                    "stock_value": "Value (₹)",
-                                    "suggested_reorder_qty": "Reorder",
-                                    "estimated_po_cost": "PO (₹)",
-                                    "expiry_date": "Expiry",
-                                    "status": "Status",
-                                }
-                            )
-                            st.dataframe(mini_df, width="stretch", hide_index=True)
-                        if msg.get("sql_display"):
-                            with st.expander("View SQL", expanded=False):
-                                st.code(msg["sql_display"], language="sql")
+                            if c in res_df.columns
+                        ]
+                        mini_df = res_df[cols_keep].head(15).rename(
+                            columns={
+                                "batch_code": "Batch",
+                                "medicine_name": "Medicine",
+                                "quantity": "Qty",
+                                "stock_value": "Value (₹)",
+                                "suggested_reorder_qty": "Reorder",
+                                "estimated_po_cost": "PO (₹)",
+                                "expiry_date": "Expiry",
+                                "status": "Status",
+                            }
+                        )
+                        st.dataframe(mini_df, width="stretch", hide_index=True)
+                    if msg.get("sql_display"):
+                        with st.expander("View Generated Read-Only SQL", expanded=False):
+                            st.code(msg["sql_display"], language="sql")
 
-        user_q = st.chat_input(
-            "Ask anything about your stock...",
-            key="mini_copilot_input",
+    # Clean, reliably typable form input inside the dialog
+    with st.form(key="copilot_form", clear_on_submit=True):
+        inp_col, send_col = st.columns([5, 1], vertical_alignment="center")
+        with inp_col:
+            user_q = st.text_input(
+                "Ask Copilot",
+                placeholder="Ask anything about your stock...",
+                label_visibility="collapsed",
+            )
+        with send_col:
+            send_clicked = st.form_submit_button(
+                "Send",
+                type="primary",
+                width="stretch",
+            )
+
+    active_q = triggered or (user_q.strip() if send_clicked and user_q.strip() else None)
+    if active_q:
+        st.session_state["copilot_messages"].append(
+            {"role": "user", "content": active_q}
         )
-        active_q = triggered or user_q
-        if active_q:
-            st.session_state["copilot_messages"].append(
-                {"role": "user", "content": active_q}
+        if not api_key and "value at risk" in active_q.lower():
+            at_risk_df = df_live[
+                df_live["expiry_status"].isin([STATUS_EXPIRED, STATUS_CRITICAL])
+                | (df_live["quarantined"] == 1)
+            ].copy()
+            risk_val = float(at_risk_df["total_value"].sum()) if not at_risk_df.empty else 0.0
+            result = {
+                "summary": (
+                    f"Total **value at risk** (Expired, Critical ≤{CRITICAL_DAYS}d, or Quarantined) is "
+                    f"**{format_inr(risk_val)}** across **{len(at_risk_df)}** batch(es)."
+                ),
+                "df": at_risk_df.rename(columns={"total_value": "stock_value"}),
+                "sql_display": (
+                    "SELECT batch_code, medicine_name, quantity, ROUND(quantity * unit_price, 2) AS stock_value, expiry_date\n"
+                    "FROM batches\n"
+                    "WHERE expiry_date <= date('now', '+30 days') OR COALESCE(quarantined, 0) = 1\n"
+                    "ORDER BY expiry_date ASC;"
+                ),
+            }
+        else:
+            result = _ask_copilot_hybrid(
+                question=active_q,
+                df=df_live,
+                low_stock_threshold=low_stock_threshold,
+                warning_days=warning_days,
+                api_key=api_key,
             )
-            # Quick special handling for "Value at risk right now?" in offline SQL mode
-            if not api_key and "value at risk" in active_q.lower():
-                at_risk_df = df_live[
-                    df_live["expiry_status"].isin([STATUS_EXPIRED, STATUS_CRITICAL])
-                    | (df_live["quarantined"] == 1)
-                ].copy()
-                risk_val = float(at_risk_df["total_value"].sum()) if not at_risk_df.empty else 0.0
-                result = {
-                    "summary": (
-                        f"Total **value at risk** (Expired, Critical ≤{CRITICAL_DAYS}d, or Quarantined) is "
-                        f"**{format_inr(risk_val)}** across **{len(at_risk_df)}** batch(es)."
-                    ),
-                    "df": at_risk_df.rename(columns={"total_value": "stock_value"}),
-                    "sql_display": (
-                        "SELECT batch_code, medicine_name, quantity, ROUND(quantity * unit_price, 2) AS stock_value, expiry_date\n"
-                        "FROM batches\n"
-                        "WHERE expiry_date <= date('now', '+30 days') OR COALESCE(quarantined, 0) = 1\n"
-                        "ORDER BY expiry_date ASC;"
-                    ),
-                }
-            else:
-                result = _ask_copilot_hybrid(
-                    question=active_q,
-                    df=df_live,
-                    low_stock_threshold=low_stock_threshold,
-                    warning_days=warning_days,
-                    api_key=api_key,
-                )
 
-            st.session_state["copilot_messages"].append(
-                {
-                    "role": "assistant",
-                    "summary": result["summary"],
-                    "df": result.get("df"),
-                    "sql_display": result.get("sql_display"),
-                }
-            )
-            st.rerun()
+        st.session_state["copilot_messages"].append(
+            {
+                "role": "assistant",
+                "summary": result["summary"],
+                "df": result.get("df"),
+                "sql_display": result.get("sql_display"),
+            }
+        )
+        st.rerun(scope="fragment")
+
+
+def render_floating_copilot(
+    df_live: pd.DataFrame,
+    low_stock_threshold: int,
+    warning_days: int,
+) -> None:
+    """Render the floating bottom-right trigger button that opens the Copilot dialog."""
+    if st.button("💬 Ask Copilot", key="floating_copilot_btn"):
+        open_copilot_dialog(df_live, low_stock_threshold, warning_days)
 
 
 render_floating_copilot(df_all, low_stock_threshold, warning_days)
