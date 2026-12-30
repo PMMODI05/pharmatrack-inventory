@@ -212,6 +212,13 @@ CUSTOM_CSS = """
         color: #5EEAD4 !important;
         -webkit-text-fill-color: #5EEAD4 !important;
     }
+    section[data-testid="stSidebar"] .stRadio label p {
+        font-size: 15px !important;
+        font-weight: 500 !important;
+    }
+    section[data-testid="stSidebar"] .stRadio div[role="radiogroup"] {
+        gap: 8px !important;
+    }
     section[data-testid="stSidebar"] div[role="radiogroup"] > label {
         background: rgba(255, 255, 255, 0.06);
         border: 1px solid rgba(255, 255, 255, 0.10);
